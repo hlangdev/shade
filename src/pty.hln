@@ -43,6 +43,8 @@ extern "C" def c_chdir(path: Ptr[U8]) -> I32 = "chdir"
 extern "C" def c_setenv(name: Ptr[U8], val: Ptr[U8], overwrite: I32) -> I32 = "setenv"
 extern "C" def c_unsetenv(name: Ptr[U8]) -> I32 = "unsetenv"
 extern "C" def c_execvp(file: Ptr[U8], argv: Ptr[Ptr[U8]?]) -> I32 = "execvp"
+extern "C" def c_access(path: Ptr[U8], mode: I32) -> I32 = "access"
+extern "C" def c_strlen(s: Ptr[U8]) -> Usize = "strlen"
 extern "C" def c__exit(code: I32) -> Void = "_exit"
 extern "C" def c_kill(pid: I32, sig: I32) -> I32 = "kill"
 extern "C" def c_signal(sig: I32, handler: Usize) -> Usize = "signal"
@@ -150,7 +152,22 @@ def pty_decode_wait_status(st: I32) -> I32
   128 + sig
 end
 
-def pty_spawn(shell_path: String, cmd_arg: String, cwd: String, cols: I32, rows: I32, px_w: I32, px_h: I32, os_id: sp.OsIdentity, cfg: cfgmod.Config) -> Pty
+def pty_has_shell_meta(s: String) -> Bool
+  i: Usize = 0
+  while i < s.len
+    b = s[i]
+    if b <= 32 or b == 127
+      return true
+    end
+    if b == 59 or b == 124 or b == 38 or b == 60 or b == 62 or b == 36 or b == 96 or b == 40 or b == 41 or b == 123 or b == 125 or b == 42 or b == 63 or b == 91 or b == 93 or b == 39 or b == 34 or b == 92 or b == 126 or b == 35 or b == 61
+      return true
+    end
+    i += 1
+  end
+  false
+end
+
+def pty_spawn_argv(shell_path: String, cmd_arg: String, cmd_argv: Array[String], cwd: String, cols: I32, rows: I32, px_w: I32, px_h: I32, os_id: sp.OsIdentity, cfg: cfgmod.Config) -> Pty
   p = Pty.new()
   mfd = c_posix_openpt(o_rdwr | pty_o_noctty())
   if mfd < 0
@@ -189,11 +206,26 @@ def pty_spawn(shell_path: String, cmd_arg: String, cwd: String, cols: I32, rows:
     end
   end
 
+  # Prepare argv pointers and shell-meta check before fork so the child never allocates
+  exec_ptrs = Array[Ptr[U8]?].new()
+  single_meta = false
+  if cmd_argv.len > 0
+    ai: Usize = 0
+    while ai < cmd_argv.len
+      exec_ptrs.push(cmd_argv[ai].cstr)
+      ai += 1
+    end
+    exec_ptrs.push(nil)
+    if cmd_argv.len == 1
+      single_meta = pty_has_shell_meta(cmd_argv[0])
+    end
+  end
+
   # Prepare built-in Powerline prompt (Logo > Shell > Directory > Git) for interactive shells
   bash_rc = ""
   zsh_zdir = ""
   orig_zdotdir = env.get("ZDOTDIR") ?? ""
-  if cmd_arg.len == 0 and cfg.shell_integration
+  if cmd_arg.len == 0 and cmd_argv.len == 0 and cfg.shell_integration
     sh_base = shp.shell_basename(sh)
     if sh_base == "bash"
       bash_rc = shp.write_bash_init(os_id, cfg)
@@ -241,7 +273,7 @@ def pty_spawn(shell_path: String, cmd_arg: String, cwd: String, cols: I32, rows:
     _ = c_setenv("TERM".cstr, "xterm-256color".cstr, 1)
     _ = c_setenv("COLORTERM".cstr, "truecolor".cstr, 1)
     _ = c_setenv("TERM_PROGRAM".cstr, "shade".cstr, 1)
-    _ = c_setenv("TERM_PROGRAM_VERSION".cstr, "0.1.4".cstr, 1)
+    _ = c_setenv("TERM_PROGRAM_VERSION".cstr, "0.1.5".cstr, 1)
     if zsh_zdir.len > 0
       if orig_zdotdir.len > 0
         _ = c_setenv("SHADE_ORIG_ZDOTDIR".cstr, orig_zdotdir.cstr, 1)
@@ -249,6 +281,29 @@ def pty_spawn(shell_path: String, cmd_arg: String, cwd: String, cols: I32, rows:
         _ = c_unsetenv("SHADE_ORIG_ZDOTDIR".cstr)
       end
       _ = c_setenv("ZDOTDIR".cstr, zsh_zdir.cstr, 1)
+    end
+
+    if cmd_argv.len > 0
+      first_opt = exec_ptrs[0]
+      if first_opt != nil
+        ef: Ptr[U8] = first_opt
+        # Multi-arg -e, plain command names, and existing paths (including spaces) exec directly.
+        # Single non-path strings containing whitespace or shell metacharacters run via POSIX /bin/sh -c.
+        if cmd_argv.len == 1 and single_meta and c_access(ef, 0) != 0
+          sh_argv = StaticArray[Ptr[U8]?, 4].zero()
+          sh_argv[0] = "/bin/sh".cstr
+          sh_argv[1] = "-c".cstr
+          sh_argv[2] = ef
+          sh_argv[3] = nil
+          _ = c_execvp("/bin/sh".cstr, &sh_argv[0])
+        else
+          _ = c_execvp(ef, &exec_ptrs[0])
+        end
+        _ = c_write(2, "shade: failed to execute ".cstr, 25)
+        _ = c_write(2, ef, c_strlen(ef))
+        _ = c_write(2, "\r\n".cstr, 2)
+      end
+      c__exit(127)
     end
 
     argv = StaticArray[Ptr[U8]?, 6].zero()
@@ -280,6 +335,11 @@ def pty_spawn(shell_path: String, cmd_arg: String, cwd: String, cols: I32, rows:
   p.child_pid = pid
   p.alive = true
   p
+end
+
+def pty_spawn(shell_path: String, cmd_arg: String, cwd: String, cols: I32, rows: I32, px_w: I32, px_h: I32, os_id: sp.OsIdentity, cfg: cfgmod.Config) -> Pty
+  empty_argv = Array[String].new()
+  pty_spawn_argv(shell_path, cmd_arg, empty_argv, cwd, cols, rows, px_w, px_h, os_id, cfg)
 end
 
 def pty_resize(p: Pty, cols: I32, rows: I32, px_w: I32, px_h: I32) -> Void
@@ -373,6 +433,23 @@ def pty_read_nonblock(p: Pty, buf: Ptr[U8], cap: Usize) -> Isize
     return n
   end
   # If read() was interrupted by EINTR while data is ready, retry once without blocking
+  pfd = PollFd.new(p.master_fd, poll_in, 0)
+  pr = c_poll(&pfd, 1, 0)
+  if pr > 0 and (pfd.revents & poll_in) != 0 and (pfd.revents & (poll_err | poll_hup | poll_nval)) == 0
+    return c_read(p.master_fd, buf, cap)
+  end
+  -1
+end
+
+# Drain buffered output remaining on master_fd even after child exit.
+def pty_drain_fd_nonblock(p: Pty, buf: Ptr[U8], cap: Usize) -> Isize
+  if p.master_fd < 0 or cap == 0
+    return -1
+  end
+  n = c_read(p.master_fd, buf, cap)
+  if n >= 0
+    return n
+  end
   pfd = PollFd.new(p.master_fd, poll_in, 0)
   pr = c_poll(&pfd, 1, 0)
   if pr > 0 and (pfd.revents & poll_in) != 0 and (pfd.revents & (poll_err | poll_hup | poll_nval)) == 0

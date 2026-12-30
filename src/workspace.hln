@@ -30,6 +30,8 @@ class Pane
   last_mouse_cell_y: I32
   bell_until_ms: I64
   bell_unread: Bool
+  hold: Bool
+  exited: Bool
 
   def initialize(id: I32, cols: I32, rows: I32, px_w: I32, px_h: I32, sb_limit: I32, p: ptymod.Pty)
     @id = id
@@ -48,6 +50,8 @@ class Pane
     @last_mouse_cell_y = -1
     @bell_until_ms = 0
     @bell_unread = false
+    @hold = false
+    @exited = false
   end
 end
 
@@ -95,6 +99,8 @@ class Workspace
   next_pane_id: I32
   shell_cmd: String
   init_cmd: String
+  init_argv: Array[String]
+  hold_on_exit: Bool
   scrollback_limit: I32
   os_id: sp.OsIdentity
   cfg: cfgmod.Config
@@ -105,6 +111,8 @@ class Workspace
     @next_pane_id = 1
     @shell_cmd = shell_cmd
     @init_cmd = init_cmd
+    @init_argv = Array[String].new()
+    @hold_on_exit = false
     @scrollback_limit = sb_limit
     @os_id = os_id
     @cfg = cfg
@@ -160,13 +168,18 @@ end
 
 def ws_spawn_pane(ws: Workspace, cwd: String, cols: I32, rows: I32, px_w: I32, px_h: I32, use_init_cmd: Bool) -> Pane
   cmd = ""
+  argv = Array[String].new()
+  pane_hold = false
   if use_init_cmd
     cmd = ws.init_cmd
+    argv = ws.init_argv
+    pane_hold = ws.hold_on_exit
   end
-  p = ptymod.pty_spawn(ws.shell_cmd, cmd, cwd, cols, rows, px_w, px_h, ws.os_id, ws.cfg)
+  p = ptymod.pty_spawn_argv(ws.shell_cmd, cmd, argv, cwd, cols, rows, px_w, px_h, ws.os_id, ws.cfg)
   id = ws.next_pane_id
   ws.next_pane_id += 1
   pane = Pane.new(id, cols, rows, px_w, px_h, ws.scrollback_limit, p)
+  pane.hold = pane_hold
   pane.term.default_fg_rgb = ws.cfg.fg
   pane.term.default_bg_rgb = ws.cfg.bg
   pane
@@ -546,8 +559,29 @@ def ws_reap_dead(ws: Workspace) -> Bool
     pi: I32 = 0
     while pi < t.panes.len.to_i32
       p = t.panes[pi.to_usize]
-      if ptymod.pty_poll_alive(p.pty)
+      if p.exited
         kept.push(p)
+      elsif ptymod.pty_poll_alive(p.pty)
+        kept.push(p)
+      elsif p.hold
+        drain_buf = StaticArray[U8, 8192].zero()
+        drains: I32 = 0
+        while drains < 64
+          dn = ptymod.pty_drain_fd_nonblock(p.pty, &drain_buf[0], 8192)
+          if dn > 0
+            termmod.term_feed(p.term, &drain_buf[0], dn.to_usize)
+            drains += 1
+          else
+            break
+          end
+        end
+        ptymod.pty_close(p.pty)
+        p.exited = true
+        p.term.cursor_visible = false
+        exit_msg = "\r\n[Process exited with status #{p.pty.exit_code}]\r\n"
+        termmod.term_feed(p.term, exit_msg.cstr, exit_msg.len)
+        kept.push(p)
+        changed = true
       else
         ptymod.pty_close(p.pty)
         if pi < t.active_idx

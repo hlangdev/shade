@@ -31,6 +31,14 @@ With `hlpkg` (binary + Linux desktop entry):
 hlpkg install hlangdev/shade
 ```
 
+With `curl` (Linux or FreeBSD, requires [`hlc`](https://github.com/hlangdev/h-lang); builds `shade` and registers the desktop entry and icon):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/hlangdev/shade/main/scripts/install.sh | sh
+```
+
+Pass `-s -- --prefix=<dir>`, `--ref=<tag>`, or `--sha256=<hex>` to customize the install prefix or verify a pinned source tarball.
+
 Or build from source (requires [`hlc`](https://github.com/hlangdev/h-lang)):
 
 ```sh
@@ -38,7 +46,7 @@ make build
 ./build/shade
 ```
 
-To install the binary, desktop entry, and icon to `~/.local` (override with `PREFIX=/path`):
+To install the binary, desktop entry (with absolute `TryExec`/`Exec` paths), and icon to `~/.local` (override with `PREFIX=/path`):
 
 ```sh
 make install
@@ -55,7 +63,7 @@ Launch **Shade** from your Applications menu, or run `shade` in a terminal (`noh
 - Fontconfig and Nerd Font auto-detection (`JetBrainsMono NF`, `Maple Mono NF`, generic `monospace`, etc.) with bold, italic, symbol, and wide/combining Unicode support
 - Ghostty-style config at `~/.config/shade/config` with live reload (`Ctrl+Shift+,`), built-in themes (`tokyo-night`, `catppuccin-mocha`, `gruvbox-dark`, `dracula`, `nord`, `h-crimson`), and Omarchy theme auto-sync
 - Automatic WCAG contrast protection for highlighted text (`minimum-contrast`)
-- Always-visible top tab bar (clickable tabs, `+`/`×` buttons, middle-click close, inactive-tab bell dot), horizontal/vertical splits with pane zoom, interactive scrollback scrollbar with search-match ticks, right-click context menu (`Shift+Right-Click` in mouse-reporting apps), incremental scrollback search (`Ctrl+Shift+F`), double/triple-click word and line selection, `Ctrl+Click` URL opening, subtle visual bell, 24-bit truecolor, OSC 52 clipboard, and standard terminal CLI flags (`-e`/`-x`/`--`, `--dir`, `-T`/`--title`, `--app-id`)
+- Always-visible top tab bar (clickable tabs, `+`/`×` buttons, middle-click close, inactive-tab bell dot), horizontal/vertical splits with pane zoom, interactive scrollback scrollbar with search-match ticks, right-click context menu (`Shift+Right-Click` in mouse-reporting apps), incremental scrollback search (`Ctrl+Shift+F`), double/triple-click word and line selection, `Ctrl+Click` URL opening, subtle visual bell, 24-bit truecolor, OSC 52 clipboard, and standard terminal CLI flags (`-e`/`-x`/`--` with direct `execvp` for multi-arg commands and existing paths, `--dir`, `-T`/`--title`, `--app-id`, `--hold`)
 
 ## Shortcuts
 
@@ -98,6 +106,19 @@ Common options:
 - `widget-position` (`inline`, `right`, `bar`, `none`), `widgets` (`cpu`, `ram`, `temp`, `gpu`, `no-spark`), `shell-integration` (`true`/`false`)
 - `scrollback-limit`, `scroll-lines`, `scroll-on-output`, `scroll-on-keystroke`, `visual-bell`, `shell`
 - Color overrides: `background`, `foreground`, `accent`, `cursor-color`, `cursor-text`, `selection-background`, `selection-foreground`, and `palette = <0-15>=#RRGGBB`
+
+## Desktop Integration
+
+`shade.desktop` includes `Categories=System;TerminalEmulator;`, `Keywords=`, `StartupWMClass=shade`, and the XDG terminal execution keys (`X-TerminalArgExec`, `X-TerminalArgDir`, `X-TerminalArgTitle`, `X-TerminalArgAppId`, and `X-TerminalArgHold`) for `xdg-terminal-exec`, GNOME, KDE, and LXQt launchers. `scripts/install.sh` (and `make install`) writes escaped absolute `TryExec` and `Exec` paths and refreshes `update-desktop-database` and `gtk-update-icon-cache` so Shade launches from application menus even when `~/.local/bin` is not in the session `PATH`.
+
+For `libfm-qt` / PCManFM-Qt (`terminals.list`), use:
+
+```ini
+[shade]
+open_arg=-e
+noclose_arg=--hold -e
+desktop_id=shade.desktop
+```
 
 ## Testing
 

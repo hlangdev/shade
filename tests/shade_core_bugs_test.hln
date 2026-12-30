@@ -1194,3 +1194,148 @@ def test_search_word_line_selection_url_bell_and_qol_config() -> Void
   cfgmod.apply_config_text(qc, "visual-bell = false\nscroll-on-output = true\nscroll-on-keystroke = false\n")
   test.assert(!qc.visual_bell and qc.scroll_on_output and !qc.scroll_on_keystroke, "QOL config keys parsed")
 end
+
+def read_pty_to_exit(p: ptymod.Pty) -> String
+  out = Array[U8].new()
+  buf = StaticArray[U8, 4096].zero()
+  tries: I32 = 0
+  while tries < 100
+    n = ptymod.pty_read_nonblock(p, &buf[0], 4096)
+    if n > 0
+      i: Usize = 0
+      while i < n.to_usize
+        out.push(buf[i])
+        i += 1
+      end
+    end
+    if !ptymod.pty_poll_alive(p)
+      m: I32 = 0
+      while m < 16
+        dn = ptymod.pty_drain_fd_nonblock(p, &buf[0], 4096)
+        if dn > 0
+          j: Usize = 0
+          while j < dn.to_usize
+            out.push(buf[j])
+            j += 1
+          end
+          m += 1
+        else
+          break
+        end
+      end
+      break
+    end
+    time.sleep_ms(10)
+    tries += 1
+  end
+  out.as_slice.to_string
+end
+
+def test_direct_argv_exec_and_hold_on_exit() -> Void
+  os_id = sp.OsIdentity.new()
+  cfg = cfgmod.Config.new()
+  cfg.shell_integration = false
+
+  # 1. Multi-arg direct execvp preserves spaces, $, single quotes, and backticks without shell interpretation
+  argv1 = Array[String].new()
+  argv1.push("/bin/sh")
+  argv1.push("-c")
+  argv1.push("printf 'ARG=<%s>\\n' \"$1\"")
+  argv1.push("sh")
+  argv1.push("a b $HOME 'q' `id`")
+  p1 = ptymod.pty_spawn_argv("/nonexistent-user-shell", "", argv1, "", 80, 24, 640, 384, os_id, cfg)
+  t1 = read_pty_to_exit(p1)
+  test.assert(str.contains(t1, "ARG=<a b $HOME 'q' `id`>"), "multi-arg direct exec preserves literal metacharacters")
+  test.assert_eq_i64(p1.exit_code.to_i64, 0, "multi-arg direct exec exited 0")
+  ptymod.pty_close(p1)
+
+  # 2. Single-arg existing path containing spaces execs directly (no word-splitting)
+  tmp_dir = "#{fs.temp_dir()}/shade_exec test_#{t_getpid()}"
+  _ = fs.remove_all(tmp_dir)
+  _ = fs.mkdir_all(tmp_dir)
+  script_path = "#{tmp_dir}/my script.sh"
+  _ = fs.write_file(script_path, "#!/bin/sh\nprintf 'PATH_EXEC_OK\\n'\nexit 0\n")
+  _ = proc.run_argv("chmod", ["+x", script_path])
+  argv2 = Array[String].new()
+  argv2.push(script_path)
+  p2 = ptymod.pty_spawn_argv("/nonexistent-user-shell", "", argv2, "", 80, 24, 640, 384, os_id, cfg)
+  t2 = read_pty_to_exit(p2)
+  test.assert(str.contains(t2, "PATH_EXEC_OK"), "single-arg path with spaces execs directly")
+  test.assert_eq_i64(p2.exit_code.to_i64, 0, "single-arg path with spaces exited 0")
+  ptymod.pty_close(p2)
+  _ = fs.remove_all(tmp_dir)
+
+  # 3. Single-arg shell command string falls back to POSIX /bin/sh -c even if user shell is non-POSIX
+  argv3 = Array[String].new()
+  argv3.push("printf 'SH_FALLBACK=%s\\n' ok; exit 0")
+  p3 = ptymod.pty_spawn_argv("/nonexistent-user-shell", "", argv3, "", 80, 24, 640, 384, os_id, cfg)
+  t3 = read_pty_to_exit(p3)
+  test.assert(str.contains(t3, "SH_FALLBACK=ok"), "single-arg shell string runs via /bin/sh -c")
+  ptymod.pty_close(p3)
+
+  # 4. Missing direct command exits 127 and prints shade diagnostic
+  argv4 = Array[String].new()
+  argv4.push("shade_definitely_missing_binary_xyz")
+  p4 = ptymod.pty_spawn_argv("/bin/sh", "", argv4, "", 80, 24, 640, 384, os_id, cfg)
+  t4 = read_pty_to_exit(p4)
+  test.assert(str.contains(t4, "shade: failed to execute shade_definitely_missing_binary_xyz"), "missing binary prints diagnostic")
+  test.assert_eq_i64(p4.exit_code.to_i64, 127, "missing binary exits 127")
+  ptymod.pty_close(p4)
+
+  # 5. Held pane stays open after command exits, drains output, hides cursor, and appends exit status
+  ws_hold = wsmod.Workspace.new("/bin/sh", "", 100, os_id, cfg)
+  hold_argv = Array[String].new()
+  hold_argv.push("/bin/sh")
+  hold_argv.push("-c")
+  hold_argv.push("printf 'HELD_OUTPUT\\n'; exit 7")
+  ws_hold.init_argv = hold_argv
+  ws_hold.hold_on_exit = true
+  wsmod.ws_new_tab(ws_hold, "", 80, 24, 640, 384, true)
+  reaped_once = false
+  htries: I32 = 0
+  while htries < 100
+    _ = wsmod.ws_poll_io(ws_hold)
+    if wsmod.ws_reap_dead(ws_hold)
+      reaped_once = true
+      break
+    end
+    time.sleep_ms(10)
+    htries += 1
+  end
+  test.assert(reaped_once, "held pane exit detected once")
+  test.assert_eq_i64(ws_hold.tabs.len.to_i64, 1, "held pane remains open after child exit")
+  hp_opt = wsmod.ws_active_pane(ws_hold)
+  test.assert(hp_opt != nil, "held pane still active")
+  if hp_opt != nil
+    hp: wsmod.Pane = hp_opt
+    test.assert(hp.hold and hp.exited, "held pane flagged hold and exited")
+    test.assert_eq_i64(hp.pty.master_fd.to_i64, -1, "held pane closed master_fd after draining")
+    test.assert(!hp.term.cursor_visible, "held pane hides cursor after exit")
+    termmod.term_select_all(hp.term)
+    htext = termmod.term_selected_text(hp.term)
+    test.assert(str.contains(htext, "HELD_OUTPUT"), "held pane retained trailing command output")
+    test.assert(str.contains(htext, "[Process exited with status 7]"), "held pane appended exit status line")
+  end
+  test.assert(!wsmod.ws_reap_dead(ws_hold), "subsequent ws_reap_dead on held exited pane returns false")
+  wsmod.ws_close_all(ws_hold)
+
+  # 6. Non-held pane still closes cleanly when child exits
+  ws_norm = wsmod.Workspace.new("/bin/sh", "", 100, os_id, cfg)
+  norm_argv = Array[String].new()
+  norm_argv.push("/bin/sh")
+  norm_argv.push("-c")
+  norm_argv.push("exit 0")
+  ws_norm.init_argv = norm_argv
+  ws_norm.hold_on_exit = false
+  wsmod.ws_new_tab(ws_norm, "", 80, 24, 640, 384, true)
+  ntries: I32 = 0
+  while ntries < 100
+    if wsmod.ws_reap_dead(ws_norm)
+      break
+    end
+    time.sleep_ms(10)
+    ntries += 1
+  end
+  test.assert_eq_i64(ws_norm.tabs.len.to_i64, 0, "non-held pane closed on exit")
+  wsmod.ws_close_all(ws_norm)
+end

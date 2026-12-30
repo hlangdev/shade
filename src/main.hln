@@ -20,7 +20,7 @@ import "telemetry" as telmod
 import "term" as termmod
 import "workspace" as wsmod
 
-const shade_version: String = "0.1.4"
+const shade_version: String = "0.1.5"
 
 def print_help() -> Void
   puts("shade #{shade_version} — fast native terminal emulator written in H")
@@ -35,7 +35,8 @@ def print_help() -> Void
   puts("  --dir=<path>           Initial working directory")
   puts("  --title=<text>         Initial window title")
   puts("  --app-id=<id>          Window application ID")
-  puts("  -e <command...>        Run command inside the initial shell")
+  puts("  --hold                 Keep the window open after an -e command exits")
+  puts("  -e <command...>        Run command directly (or via /bin/sh for a single shell string)")
   puts("  --backend=<name>       Display backend (auto, wayland, x11)")
   puts("  --status-bar=<pos>     Status bar position (bottom, top, none)")
   puts("  --opacity=<0.0..1.0>   Background opacity (e.g. 0.85 or 85%)")
@@ -1935,25 +1936,6 @@ def run_smoke_test(cfg: cfgmod.Config) -> I32
   1
 end
 
-def shell_quote_arg(s: String) -> String
-  out = Array[U8].new()
-  out.push(39) # '\''
-  i: Usize = 0
-  while i < s.len
-    if s[i] == 39
-      out.push(39)
-      out.push(92)
-      out.push(39)
-      out.push(39)
-    else
-      out.push(s[i])
-    end
-    i += 1
-  end
-  out.push(39)
-  out.as_slice.to_string
-end
-
 def main() -> I32
   args = env.args()
   cfg_path = ""
@@ -1963,6 +1945,8 @@ def main() -> I32
   init_title = "shade"
   app_id = "shade"
   cmd_arg = ""
+  cmd_argv = Array[String].new()
+  hold_on_exit = false
   backend_name = "auto"
   bar_override = ""
   opacity_override = ""
@@ -2029,17 +2013,13 @@ def main() -> I32
       if n_opt != nil
         font_override = n_opt
       end
+    elsif a == "--hold"
+      hold_on_exit = true
     elsif (a == "-e" or a == "-x" or a == "--") and i + 1 < args.len
       i += 1
-      if i + 1 == args.len
-        cmd_arg = args[i]
-      else
-        joined = "exec " + shell_quote_arg(args[i])
-        while i + 1 < args.len
-          i += 1
-          joined = joined + " " + shell_quote_arg(args[i])
-        end
-        cmd_arg = joined
+      while i < args.len
+        cmd_argv.push(args[i])
+        i += 1
       end
       break
     end
@@ -2111,6 +2091,8 @@ def main() -> I32
 
   home = env.get("HOME") ?? ""
   ws = wsmod.Workspace.new(cfg.shell, cmd_arg, cfg.scrollback_limit, os_id, cfg)
+  ws.init_argv = cmd_argv
+  ws.hold_on_exit = hold_on_exit
   wsmod.ws_new_tab(ws, init_dir, init_cols, init_rows, init_w, init_ah, true)
   relayout_workspace(ws, cfg, &fe, init_w, init_h, cur_scale)
   _ = wsmod.ws_refresh_probes(ws, home)

@@ -4,6 +4,7 @@ Type=Application
 Name=Shade
 GenericName=Terminal
 Comment=Fast native terminal emulator written in H
+Keywords=terminal;shell;prompt;command;commandline;cmd;
 TryExec=shade
 Exec=shade
 Icon=shade
@@ -15,3 +16,4 @@ X-TerminalArgExec=-e
 X-TerminalArgDir=--dir=
 X-TerminalArgTitle=--title=
 X-TerminalArgAppId=--app-id=
+X-TerminalArgHold=--hold

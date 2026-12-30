@@ -1417,7 +1417,7 @@ def test_highlight_contrast_baseline_centering_and_x11_icon() -> Void
     fnt.term_font_close(&fe_hc)
   end
 
-  # 3. X11 _NET_WM_ICON Shade logo payload: 16/24/32/64px entries, straight ARGB pixels, transparent corners, cyan chevron
+  # 3. X11 _NET_WM_ICON Shade logo payload: 16/24/32/64px entries, straight ARGB pixels, transparent corners, dual shaded panes with carved >_
   icon_cnt: I32 = 0
   icon_opt = disp.x11_build_net_wm_icon_data(&icon_cnt)
   test.assert(icon_opt != nil, "built X11 _NET_WM_ICON buffer")
@@ -1435,21 +1435,45 @@ def test_highlight_contrast_baseline_centering_and_x11_icon() -> Void
     test.assert_eq_i64(arr[1862].to_i64, 64, "entry 3 width = 64")
     test.assert_eq_i64(arr[1863].to_i64, 64, "entry 3 height = 64")
 
-    # Inspect 64x64 entry (base = 1864): corner (0,0) transparent, chevron tip (29,32) cyan, cursor bar (40,40) light
+    # Inspect 64x64 entry (base = 1864; SVG 512x512 -> 8 units/px)
     base64: Usize = 1864
     corner_px = arr[base64]
-    test.assert_eq_i64(corner_px.to_i64, 0, "64x64 top-left corner is transparent outside rounded rect")
-    # Chevron apex at SVG (58,64) -> pixel (29, 32)
-    chev_px = arr[base64 + (32 * 64 + 29).to_usize]
+    test.assert_eq_i64(corner_px.to_i64, 0, "64x64 top-left corner is transparent outside panes")
+    # Rear dark pane at SVG (404,116) -> pixel (50, 14)
+    rear_px = arr[base64 + (14 * 64 + 50).to_usize]
+    rear_a = (rear_px >> 24) & 0xFF
+    rear_r = (rear_px >> 16) & 0xFF
+    rear_g = (rear_px >> 8) & 0xFF
+    rear_b = rear_px & 0xFF
+    test.assert(rear_a == 255 and rear_r < 80 and rear_g < 90 and rear_b < 110, "64x64 rear pane is opaque dark slate")
+    # Front pane top-left cyan at SVG (116,180) -> pixel (14, 22)
+    cyan_px = arr[base64 + (22 * 64 + 14).to_usize]
+    cyan_a = (cyan_px >> 24) & 0xFF
+    cyan_r = (cyan_px >> 16) & 0xFF
+    cyan_g = (cyan_px >> 8) & 0xFF
+    cyan_b = cyan_px & 0xFF
+    test.assert(cyan_a == 255 and cyan_r < 140 and cyan_g > 180 and cyan_b > 220, "64x64 front pane top-left is opaque cyan")
+    # Front pane bottom-right indigo at SVG (340,396) -> pixel (42, 49)
+    ind_px = arr[base64 + (49 * 64 + 42).to_usize]
+    ind_a = (ind_px >> 24) & 0xFF
+    ind_r = (ind_px >> 16) & 0xFF
+    ind_g = (ind_px >> 8) & 0xFF
+    ind_b = ind_px & 0xFF
+    test.assert(ind_a == 255 and ind_r < 110 and ind_g < 120 and ind_b > 200, "64x64 front pane bottom-right is opaque indigo")
+    # Carved chevron apex at SVG (220,292) -> pixel (27, 36) shows dark rear pane
+    chev_px = arr[base64 + (36 * 64 + 27).to_usize]
     chev_a = (chev_px >> 24) & 0xFF
+    chev_r = (chev_px >> 16) & 0xFF
+    chev_g = (chev_px >> 8) & 0xFF
     chev_b = chev_px & 0xFF
-    test.assert(chev_a == 255 and chev_b > 180, "64x64 chevron apex is opaque bright cyan/blue")
-    # Cursor bar center at SVG (81,81) -> pixel (40, 40)
-    cur_px = arr[base64 + (40 * 64 + 40).to_usize]
-    test.assert_eq_i64(cur_px.to_i64, 0xFFC0CAF5, "64x64 cursor bar matches #C0CAF5")
-    # Status bar active pill at SVG (32,106) -> pixel (16, 53)
-    pill_px = arr[base64 + (53 * 64 + 16).to_usize]
-    test.assert_eq_i64(pill_px.to_i64, 0xFF1793D1, "64x64 status bar pill matches #1793D1")
+    test.assert(chev_a == 255 and chev_r < 70 and chev_g < 85 and chev_b < 105, "64x64 carved chevron exposes opaque dark rear pane")
+    # Carved underscore center at SVG (292,348) -> pixel (36, 43) shows dark rear pane
+    cur_px = arr[base64 + (43 * 64 + 36).to_usize]
+    cur_a = (cur_px >> 24) & 0xFF
+    cur_r = (cur_px >> 16) & 0xFF
+    cur_g = (cur_px >> 8) & 0xFF
+    cur_b = cur_px & 0xFF
+    test.assert(cur_a == 255 and cur_r < 60 and cur_g < 75 and cur_b < 95, "64x64 carved underscore exposes opaque dark rear pane")
 
     fnt.sf_free(icon_opt)
   end

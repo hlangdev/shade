@@ -4,8 +4,17 @@ All notable changes to `shade` are documented in this file.
 
 ## [Unreleased]
 
+## [0.1.5] - 2026-12-30
+
 ### Added
 - Built-in Material 3 Expressive H & HV terminal themes (`h-obsidian` / `h-expressive-dark` / `h-dark` / `h`, `h-daylight` / `h-expressive-light` / `h-light`, `hv-midnight` / `hv-dark` / `hv`, and `hv-daylight` / `hv-light`) in `src/config.hln` while keeping `h-crimson` intact, with unit coverage in `tests/shade_test.hln`.
+- `--hold` flag (`Pane.hold` / `Workspace.hold_on_exit` in `src/workspace.hln`, `pty_drain_fd_nonblock` in `src/pty.hln`, and `X-TerminalArgHold=--hold` + `Keywords=` in `assets/shade.desktop`) to keep the window open with drained output and an exit-status line after an `-e` command exits, supporting `libfm-qt` `noclose_arg`, `xdg-terminal-exec`, KDE, and GNOME launchers.
+- `scripts/install.sh` POSIX installer (also used by `make install`) supporting both local checkouts and `curl -fsSL https://raw.githubusercontent.com/hlangdev/shade/main/scripts/install.sh | sh`, with strict HTTPS, optional `--ref=` and `--sha256=` checks, atomic binary installation, escaped absolute `Exec=`/`TryExec=` desktop registration, hicolor SVG icon install, and desktop/icon cache refresh.
+
+### Changed
+- Updated `assets/shade-logo.png`, `assets/shade.svg`, the procedural X11 `_NET_WM_ICON` rasterizer in `src/display.hln`, and the icon pixel assertions in `tests/shade_render_bugs_test.hln` to the new dual-pane Shade logo.
+- Switched `-e` / `-x` / `--` handling in `src/main.hln` and `src/pty.hln` (`pty_spawn_argv`) to direct `execvp` for multi-argument commands, plain executable names, and existing paths containing spaces, falling back to POSIX `/bin/sh -c` only for single non-path shell strings; added unit coverage in `tests/shade_core_bugs_test.hln`.
+- Updated `README.md` with `curl` installation instructions, `--hold` / direct `-e` CLI behavior, and `xdg-terminal-exec` / `libfm-qt` desktop integration notes.
 
 ## [0.1.4] - 2026-12-24
 

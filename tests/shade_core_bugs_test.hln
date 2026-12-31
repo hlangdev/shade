@@ -1339,3 +1339,67 @@ def test_direct_argv_exec_and_hold_on_exit() -> Void
   test.assert_eq_i64(ws_norm.tabs.len.to_i64, 0, "non-held pane closed on exit")
   wsmod.ws_close_all(ws_norm)
 end
+
+def test_search_preserve_sanitize_and_esc_utf8() -> Void
+  # 1. Search paste sanitizer stops at CR/LF, skips control/invalid bytes, preserves UTF-8 boundaries
+  test.assert_eq_str(termmod.term_sanitize_search_query("needle\r\nsecond line", 128), "needle", "stops at CRLF")
+  raw_ctrl = Array[U8].new()
+  raw_ctrl.push(97)
+  raw_ctrl.push(9)
+  raw_ctrl.push(98)
+  raw_ctrl.push(7)
+  raw_ctrl.push(99)
+  raw_ctrl.push(127)
+  test.assert_eq_str(termmod.term_sanitize_search_query(raw_ctrl.as_slice.to_string, 128), "abc", "skips ASCII control bytes")
+  raw_bad = Array[U8].new()
+  raw_bad.push(0x80)
+  raw_bad.push(65)
+  raw_bad.push(0xE2)
+  raw_bad.push(0x9C)
+  raw_bad.push(0x93)
+  raw_bad.push(66)
+  test.assert_eq_str(termmod.term_sanitize_search_query(raw_bad.as_slice.to_string, 128), "A✓B", "skips stray continuation byte and keeps valid UTF-8")
+  test.assert_eq_str(termmod.term_sanitize_search_query("A✓B", 3), "A", "truncates cleanly on UTF-8 boundary")
+  test.assert_eq_str(termmod.term_sanitize_search_query("A✓B", 4), "A✓", "fits complete 3-byte UTF-8 char when room allows")
+  test.assert_eq_str(termmod.term_sanitize_search_query("abc", 0), "", "zero max_add returns empty")
+
+  # 2. term_search_rebuild_ex(..., true) preserves active match when live output arrives
+  t = termmod.Terminal.new(40, 4, 50)
+  termmod.term_feed_str(t, "hit one\r\nspacer\r\nhit two\r\nspacer\r\nhit three")
+  st = termmod.SearchState.new()
+  st.open = true
+  st.query = "hit"
+  termmod.term_search_rebuild(t, st)
+  test.assert_eq_i64(st.matches.len.to_i64, 3, "initial 3 matches")
+  _ = termmod.term_search_step(t, st, 2) # jump to oldest match ("hit one", idx 2)
+  old_row = st.matches[st.current.to_usize].abs_row
+  old_col = st.matches[st.current.to_usize].col_start
+  test.assert_eq_i64(st.current.to_i64, 2, "selected oldest match idx 2")
+
+  # Append new output containing another match; preserve_current keeps user on "hit one"
+  termmod.term_feed_str(t, "\r\nhit four\r\ntail")
+  termmod.term_search_rebuild_ex(t, st, true)
+  test.assert_eq_i64(st.matches.len.to_i64, 4, "4 matches after live output")
+  test.assert_eq_i64(st.current.to_i64, 3, "index shifted from 2 to 3 to stay on exact same match")
+  test.assert_eq_i64(st.matches[st.current.to_usize].abs_row.to_i64, old_row.to_i64, "preserved match abs_row")
+  test.assert_eq_i64(st.matches[st.current.to_usize].col_start.to_i64, old_col.to_i64, "preserved match col_start")
+
+  # Default term_search_rebuild resets to newest match (idx 0)
+  termmod.term_search_rebuild(t, st)
+  test.assert_eq_i64(st.current.to_i64, 0, "default rebuild resets current to 0")
+
+  # When preserved match disappears (cleared), falls back to clamped index
+  _ = termmod.term_search_step(t, st, 3) # idx 3
+  termmod.term_clear_scrollback(t)
+  termmod.term_search_rebuild_ex(t, st, true)
+  test.assert(st.matches.len > 0 and st.current == st.matches.len.to_i32 - 1, "clamped fallback index when old match removed")
+
+  # 3. ESC interrupting an incomplete multi-byte UTF-8 sequence emits U+FFFD
+  tu = termmod.Terminal.new(10, 2, 10)
+  lead: U8 = 0xE2
+  termmod.term_feed(tu, &lead, 1)
+  feed_esc(tu, "[0mX")
+  r0 = termmod.term_visible_row(tu, 0)
+  test.assert_eq_i64(r0[0].cp.to_i64, 0xFFFD, "ESC after incomplete UTF-8 emits U+FFFD")
+  test.assert_eq_i64(r0[1].cp.to_i64, 88, "subsequent CSI and X still parsed cleanly")
+end

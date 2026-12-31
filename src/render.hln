@@ -2364,6 +2364,19 @@ def render_prompt_widgets(
   render_prompt_widgets_clipped(fe, pixels, buf_w, buf_h, pane, cfg, tel, scale_x120, false, &tmp)
 end
 
+# Choose crisp dark or white badge text with WCAG 4.5:1 preference over pill_bg.
+@[nogc]
+def pick_pill_fg(bg: U32) -> U32
+  cr_dark = rgb_contrast_x100(0x111218, bg)
+  if cr_dark >= 450
+    return 0x111218
+  end
+  if rgb_contrast_x100(0xFFFFFF, bg) >= cr_dark
+    return 0xFFFFFF
+  end
+  0x111218
+end
+
 def render_status_bar(
   fe: Ptr[fnt.TermFont],
   pixels: Ptr[U32],
@@ -2420,13 +2433,13 @@ def render_status_bar(
   end
 
   os_bg = os_id.accent_rgb
-  os_fg: U32 = 0x111218
+  os_fg = pick_pill_fg(os_bg)
   dir_bg = cfg.bar_pill_bg
   dir_fg = cfg.fg
   git_bg = cfg.palette[2]
-  git_fg: U32 = 0x111218
+  git_fg = pick_pill_fg(git_bg)
   proj_bg = cfg.palette[5]
-  proj_fg: U32 = 0x111218
+  proj_fg = pick_pill_fg(proj_bg)
 
   dir_icon = sp.icon_folder
   if cwd_text == "~"
@@ -2541,13 +2554,15 @@ def render_status_bar(
         elsif cfg.widget_gpu_temp and tel.gpu_temp_c > 0
           tel_col = metric_color_temp(tel.gpu_temp_c, cfg)
         end
+        tel_col = ensure_fg_contrast(tel_col, cfg.bar_pill_bg, 450)
         _ = fnt.draw_utf8_text_clipped(fe, pixels, buf_w, buf_h, tx0 + s8, ty, tel_str.cstr, tel_str.len, tel_col, 0, tx0, clip_y0, tx0 + tw, clip_y1)
       end
     end
   end
   if rx > x + s8
     full_r = pane_info + right_txt
-    _ = fnt.draw_utf8_text_clipped(fe, pixels, buf_w, buf_h, rx, ty, full_r.cstr, full_r.len, cfg.palette[7], 0, rx, clip_y0, buf_w, clip_y1)
+    right_fg = ensure_fg_contrast(cfg.palette[7], cfg.bar_bg, 450)
+    _ = fnt.draw_utf8_text_clipped(fe, pixels, buf_w, buf_h, rx, ty, full_r.cstr, full_r.len, right_fg, 0, rx, clip_y0, buf_w, clip_y1)
   end
 end
 

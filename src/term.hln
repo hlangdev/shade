@@ -2300,6 +2300,7 @@ def term_feed_byte(t: Terminal, b: U8) -> Void
     if t.utf8_rem > 0
       t.utf8_rem = 0
       t.utf8_len = 0
+      term_put_cp(t, 0xFFFD)
     end
     t.pstate = parse_esc
     return
@@ -3188,7 +3189,73 @@ def term_search_pop_char(q: String) -> String
   q.slice(0, cut).to_string
 end
 
-def term_search_rebuild(t: Terminal, st: SearchState) -> Void
+def term_sanitize_search_query(raw: String, max_add: Usize) -> String
+  if raw.len == 0 or max_add == 0
+    return ""
+  end
+  out = Array[U8].new()
+  i: Usize = 0
+  while i < raw.len
+    b = raw[i]
+    if b == 10 or b == 13
+      break
+    end
+    if b < 32 or b == 127
+      i += 1
+      next
+    end
+    if b >= 0x80 and (b < 0xC2 or b > 0xF4)
+      i += 1
+      next
+    end
+    seq_len: Usize = 1
+    if b >= 0xC2 and b <= 0xDF
+      seq_len = 2
+    elsif b >= 0xE0 and b <= 0xEF
+      seq_len = 3
+    elsif b >= 0xF0 and b <= 0xF4
+      seq_len = 4
+    end
+    if i + seq_len > raw.len
+      break
+    end
+    if out.len + seq_len > max_add
+      break
+    end
+    valid = true
+    k: Usize = 1
+    while k < seq_len
+      if (raw[i + k] & 0xC0) != 0x80
+        valid = false
+        break
+      end
+      k += 1
+    end
+    if !valid
+      i += 1
+      next
+    end
+    j: Usize = 0
+    while j < seq_len
+      out.push(raw[i + j])
+      j += 1
+    end
+    i += seq_len
+  end
+  out.as_slice.to_string
+end
+
+def term_search_rebuild_ex(t: Terminal, st: SearchState, preserve_current: Bool) -> Void
+  had_prev = false
+  prev_idx = st.current
+  prev_row: I32 = 0
+  prev_col: I32 = 0
+  if preserve_current and st.current >= 0 and st.current < st.matches.len.to_i32
+    had_prev = true
+    pm = st.matches[st.current.to_usize]
+    prev_row = pm.abs_row
+    prev_col = pm.col_start
+  end
   st.matches = Array[SearchMatch].new()
   st.current = -1
   if st.query.len == 0
@@ -3260,9 +3327,35 @@ def term_search_rebuild(t: Terminal, st: SearchState) -> Void
   end
 
   if st.matches.len > 0
-    st.current = 0
+    if had_prev
+      found_idx: I32 = -1
+      mi: Usize = 0
+      while mi < st.matches.len
+        m = st.matches[mi]
+        if m.abs_row == prev_row and m.col_start == prev_col
+          found_idx = mi.to_i32
+          break
+        end
+        mi += 1
+      end
+      if found_idx >= 0
+        st.current = found_idx
+      elsif prev_idx >= st.matches.len.to_i32
+        st.current = st.matches.len.to_i32 - 1
+      elsif prev_idx >= 0
+        st.current = prev_idx
+      else
+        st.current = 0
+      end
+    else
+      st.current = 0
+    end
   end
   term_mark_all_dirty(t)
+end
+
+def term_search_rebuild(t: Terminal, st: SearchState) -> Void
+  term_search_rebuild_ex(t, st, false)
 end
 
 def term_search_jump_to_current(t: Terminal, st: SearchState) -> Bool

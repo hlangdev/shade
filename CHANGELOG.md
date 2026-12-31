@@ -4,6 +4,13 @@ All notable changes to `shade` are documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+- Selected legible foreground colors (`pick_pill_fg` and `ensure_fg_contrast`) for status-bar OS, git, project, telemetry, and right-side readout badges so light themes (`h-daylight`, `hv-daylight`) and dark OS accents (such as FreeBSD, Debian, Fedora, and Gentoo) maintain readable contrast without altering bright pastel pills on dark themes (`src/render.hln`, `tests/shade_render_bugs_test.hln`).
+- Preserved the active scrollback search match across live PTY output, resize, font zoom, and config reload (`term_search_rebuild_ex`), rebuilt open search state on `Ctrl+Shift+,`, and sanitized pasted search queries to stop at CR/LF, skip ASCII control or invalid UTF-8 bytes, and truncate cleanly on UTF-8 boundaries (`term_sanitize_search_query` in `src/term.hln`, wired in `src/main.hln`).
+- Emitted `U+FFFD` when `ESC` interrupts an incomplete multi-byte UTF-8 sequence in ground state, matching existing control-byte interruption handling (`src/term.hln`, `tests/shade_core_bugs_test.hln`).
+- Kept active search bars, selection drags, scrollbar drags, URL hover state, context menus, and mouse-reporting flags alive when an unrelated background tab or split pane exits (`reconcile_ui_after_reap` in `src/main.hln`).
+- Updated `--help` output to list all built-in theme presets (`h-obsidian`, `h-daylight`, `hv-midnight`, `hv-daylight`) and supported CLI aliases (`-x`, `-T`, `--working-directory`, `--app-id`, `--`) (`src/main.hln`).
+
 ## [0.1.5] - 2026-12-30
 
 ### Added

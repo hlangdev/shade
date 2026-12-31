@@ -1927,3 +1927,78 @@ def test_scrollbar_track_search_overlay_context_qol_bell_and_zoom() -> Void
 
   fnt.sf_free(px_opt)
 end
+
+def test_status_bar_pill_contrast_on_light_and_dark_themes() -> Void
+  # 1. Dark themes keep crisp dark badge text on bright pastel pills
+  test.assert_eq_i64(rnd.pick_pill_fg(0x9ECE6A).to_i64, 0x111218, "tokyo-night green pill keeps dark fg")
+  test.assert_eq_i64(rnd.pick_pill_fg(0xBB9AF7).to_i64, 0x111218, "tokyo-night purple pill keeps dark fg")
+
+  # 2. Light themes and dark OS accents switch to crisp white text for WCAG contrast
+  test.assert_eq_i64(rnd.pick_pill_fg(0x137333).to_i64, 0xFFFFFF, "h-daylight dark green pill uses white fg")
+  test.assert_eq_i64(rnd.pick_pill_fg(0xD81B60).to_i64, 0xFFFFFF, "h-daylight dark magenta pill uses white fg")
+  test.assert_eq_i64(rnd.pick_pill_fg(0x4F46E5).to_i64, 0xFFFFFF, "hv-daylight indigo pill uses white fg")
+  test.assert_eq_i64(rnd.pick_pill_fg(0xAB2B28).to_i64, 0xFFFFFF, "FreeBSD accent pill uses white fg")
+  test.assert_eq_i64(rnd.pick_pill_fg(0xD70A53).to_i64, 0xFFFFFF, "Debian accent pill uses white fg")
+  test.assert_eq_i64(rnd.pick_pill_fg(0x54487A).to_i64, 0xFFFFFF, "Gentoo accent pill uses white fg")
+  test.assert(rnd.rgb_contrast_x100(rnd.pick_pill_fg(0x137333), 0x137333) >= 450, "h-daylight green pill meets 4.5:1")
+  test.assert(rnd.rgb_contrast_x100(rnd.pick_pill_fg(0x0D9488), 0x0D9488) >= 350, "hv-daylight teal pill picks legible contrast")
+
+  # 3. Render status bar under h-daylight with FreeBSD badge + git branch and verify white glyph pixels inside dark pills
+  fe = fnt.TermFont.zero()
+  _ = fnt.term_font_init(&fe, "", 14)
+  cfg = cfgmod.Config.new()
+  cfgmod.apply_theme_preset(cfg, "h-daylight")
+  cfg.status_bar = cfgmod.bar_bottom
+  cfg.os_logo_mode = cfgmod.os_logo_both
+  cfg.widget_position = cfgmod.widget_bar
+  os_id = sp.parse_os_release_identity("freebsd", "")
+  tel = telmod.Telemetry.new()
+  tel.cpu_pct = 12
+  tel.ram_total_mb = 16384
+  tel.ram_used_mb = 4096
+  tel.ram_pct = 25
+  ws = wsmod.Workspace.new("/bin/sh", "", 100, os_id, cfg)
+  t = make_tab_with_pane(1, "main", 80, 20, 0, 0, 900, 300)
+  t.panes[0].probe.cwd_short = "~/proj"
+  t.panes[0].probe.git_branch = "main"
+  t.panes[0].probe.project_badge = "H"
+  ws.tabs.push(t)
+
+  bw: I32 = 900
+  bh: I32 = 40
+  px_opt = fnt.sf_calloc((bw * bh).to_usize, 4)
+  test.assert(px_opt != nil, "allocated status bar framebuffer")
+  if px_opt == nil
+    fnt.term_font_close(&fe)
+    return
+  end
+  pixels = bitcast[Ptr[U32]](px_opt)
+  rnd.render_status_bar(&fe, pixels, bw, bh, 0, bh, ws, cfg, 255, os_id, tel, scl.scale_base, 14)
+
+  saw_light_os_fg = false
+  saw_light_git_fg = false
+  y: I32 = 0
+  while y < bh
+    x: I32 = 0
+    while x < bw / 2
+      pv = pixels[(y * bw + x).to_usize] & 0x00FFFFFF
+      r = ((pv >> 16) & 0xFF).to_i32
+      g = ((pv >> 8) & 0xFF).to_i32
+      b = (pv & 0xFF).to_i32
+      # Look for blended white glyph pixels sitting inside FreeBSD crimson (red > green+blue) and h-daylight green (green > red+30)
+      if r > 210 and g > 140 and b > 140 and r > g + 20
+        saw_light_os_fg = true
+      end
+      if g > 180 and r > 120 and b > 130 and g > r + 20
+        saw_light_git_fg = true
+      end
+      x += 1
+    end
+    y += 1
+  end
+  test.assert(saw_light_os_fg, "FreeBSD dark crimson OS pill renders bright glyph text")
+  test.assert(saw_light_git_fg, "h-daylight dark green git pill renders bright glyph text")
+
+  fnt.sf_free(px_opt)
+  fnt.term_font_close(&fe)
+end

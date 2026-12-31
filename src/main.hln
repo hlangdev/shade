@@ -29,14 +29,14 @@ def print_help() -> Void
   puts("")
   puts("Options:")
   puts("  --config=<path>        Load custom Ghostty-style config file")
-  puts("  --theme=<name>         Theme preset (auto, tokyo-night, catppuccin-mocha, gruvbox-dark, dracula, nord, h-crimson)")
+  puts("  --theme=<name>         Theme preset (auto, tokyo-night, catppuccin-mocha, gruvbox-dark, dracula, nord, h-crimson, h-obsidian, h-daylight, hv-midnight, hv-daylight)")
   puts("  --font-size=<px>       Initial font size in pixels (8..40)")
   puts("  --shell=<path>         Shell executable override")
-  puts("  --dir=<path>           Initial working directory")
-  puts("  --title=<text>         Initial window title")
+  puts("  --dir=<path>           Initial working directory (--working-directory)")
+  puts("  -T, --title=<text>     Initial window title")
   puts("  --app-id=<id>          Window application ID")
   puts("  --hold                 Keep the window open after an -e command exits")
-  puts("  -e <command...>        Run command directly (or via /bin/sh for a single shell string)")
+  puts("  -e, -x, -- <cmd...>    Run command directly (or via /bin/sh for a single shell string)")
   puts("  --backend=<name>       Display backend (auto, wayland, x11)")
   puts("  --status-bar=<pos>     Status bar position (bottom, top, none)")
   puts("  --opacity=<0.0..1.0>   Background opacity (e.g. 0.85 or 85%)")
@@ -52,7 +52,7 @@ def rebuild_search_if_open(ws: wsmod.Workspace, ui: UiState) -> Void
   end
   sp_opt = ws_find_pane_by_id(ws, ui.search_pane_id)
   if sp_opt != nil
-    termmod.term_search_rebuild(sp_opt.term, ui.search)
+    termmod.term_search_rebuild_ex(sp_opt.term, ui.search, true)
   end
 end
 
@@ -452,6 +452,64 @@ def tab_titles_sig(ws: wsmod.Workspace) -> U64
     ti += 1
   end
   h
+end
+
+def reconcile_ui_after_reap(
+  ws: wsmod.Workspace,
+  ui: UiState,
+  prev_active_pane_id: I32,
+  prev_tab_pane_count: Usize,
+  prev_tab_count: Usize,
+  full_mask: Ptr[U8],
+  chrome_mask: Ptr[U8],
+  mouse_rep_mask: Ptr[U8]
+) -> Void
+  cur_active_id: I32 = -1
+  cur_ap = wsmod.ws_active_pane(ws)
+  if cur_ap != nil
+    cur_active_id = cur_ap.id
+  end
+  cur_tab_panes: Usize = 0
+  cur_at = wsmod.ws_active_tab(ws)
+  if cur_at != nil
+    cur_tab_panes = cur_at.panes.len
+  end
+
+  if cur_active_id != prev_active_pane_id
+    if cur_ap != nil
+      cur_ap.term.sel_dragging = false
+    end
+    ui.sel_mode = 0
+    mouse_rep_mask.* = 0
+  end
+  if cur_active_id != prev_active_pane_id or cur_tab_panes != prev_tab_pane_count
+    if ui.ctx_menu.open
+      rnd.ctx_menu_close(&ui.ctx_menu)
+    end
+  elsif ui.ctx_menu.open and ws_find_pane_by_id(ws, ui.ctx_menu.pane_id) == nil
+    rnd.ctx_menu_close(&ui.ctx_menu)
+  end
+  if ui.sb_drag_active and (cur_tab_panes != prev_tab_pane_count or ws_find_pane_by_id(ws, ui.sb_drag_pane_id) == nil)
+    ui.sb_drag_active = false
+    ui.sb_drag_pane_id = -1
+  end
+  if ui.sb_hover_pane_id >= 0 and ws_find_pane_by_id(ws, ui.sb_hover_pane_id) == nil
+    ui.sb_hover_pane_id = -1
+  end
+  if ui.search.open and ws_find_pane_by_id(ws, ui.search_pane_id) == nil
+    ui.search.open = false
+    ui.search_pane_id = -1
+  end
+  if ui.url_hover_pane_id >= 0 and ws_find_pane_by_id(ws, ui.url_hover_pane_id) == nil
+    _ = clear_url_hover(ui, full_mask)
+  end
+  if ws.tabs.len != prev_tab_count
+    ui.tab_hover_idx = -1
+    ui.tab_hover_close_idx = -1
+    ui.tab_hover_new = false
+  end
+  full_mask.* = 3
+  chrome_mask.* = 3
 end
 
 def ui_cancel_overlays(ui: UiState, full_mask: Ptr[U8], chrome_mask: Ptr[U8]) -> Bool
@@ -888,13 +946,9 @@ def handle_input(
     elsif ck == 86 or ck == 118 # Ctrl+Shift+V: paste clipboard (into search if open)
       if ui.search.open
         clip_s = disp.disp_get_clipboard(w)
-        if clip_s.len > 0
-          nl_opt = str.index_of(clip_s, "\n")
-          add_s = clip_s
-          if nl_opt != nil
-            add_s = clip_s.slice(0, nl_opt).to_string
-          end
-          if add_s.len > 0 and ui.search.query.len + add_s.len <= 128
+        if clip_s.len > 0 and ui.search.query.len < 128
+          add_s = termmod.term_sanitize_search_query(clip_s, 128 - ui.search.query.len)
+          if add_s.len > 0
             ui.search.query = ui.search.query + add_s
             sp_opt = ws_find_pane_by_id(ws, ui.search_pane_id)
             if sp_opt == nil
@@ -1061,6 +1115,7 @@ def handle_input(
 
     if need_relayout
       relayout_workspace(ws, cfg, fe, buf_w, buf_h, scale_x120)
+      rebuild_search_if_open(ws, ui)
     end
     if had_activity
       return true
@@ -1386,13 +1441,9 @@ def handle_input(
       return true
     elsif inp.ctrl_down and (inp.ctrl_key == 118 or inp.ctrl_key == 86) # Ctrl+V pastes into query
       clip_sv = disp.disp_get_clipboard(w)
-      if clip_sv.len > 0
-        nl_v = str.index_of(clip_sv, "\n")
-        add_v = clip_sv
-        if nl_v != nil
-          add_v = clip_sv.slice(0, nl_v).to_string
-        end
-        if add_v.len > 0 and ui.search.query.len + add_v.len <= 128
+      if clip_sv.len > 0 and ui.search.query.len < 128
+        add_v = termmod.term_sanitize_search_query(clip_sv, 128 - ui.search.query.len)
+        if add_v.len > 0
           ui.search.query = ui.search.query + add_v
           termmod.term_search_rebuild(sp_pane.term, ui.search)
           _ = termmod.term_search_jump_to_current(sp_pane.term, ui.search)
@@ -2306,7 +2357,7 @@ def main() -> I32
           chrome_mask = 3
         end
         if ui.search.open and ui.search_pane_id == ap_io.id
-          termmod.term_search_rebuild(ap_io.term, ui.search)
+          termmod.term_search_rebuild_ex(ap_io.term, ui.search, true)
           full_mask = 3
         end
       end
@@ -2337,17 +2388,26 @@ def main() -> I32
       need_present = true
     end
 
+    prev_active_pane_id: I32 = -1
+    prev_ap_reap = wsmod.ws_active_pane(ws)
+    if prev_ap_reap != nil
+      prev_active_pane_id = prev_ap_reap.id
+    end
+    prev_tab_pane_count: Usize = 0
+    prev_at_reap = wsmod.ws_active_tab(ws)
+    if prev_at_reap != nil
+      prev_tab_pane_count = prev_at_reap.panes.len
+    end
+    prev_tab_count = ws.tabs.len
+
     reaped = wsmod.ws_reap_dead(ws)
     if reaped
       if ws.tabs.len == 0
         break
       end
-      _ = ui_cancel_overlays(ui, &full_mask, &chrome_mask)
-      clear_tab_interaction(ws, ui, &mouse_rep_mask)
-      ui.tab_hover_idx = -1
-      ui.tab_hover_close_idx = -1
-      ui.tab_hover_new = false
+      reconcile_ui_after_reap(ws, ui, prev_active_pane_id, prev_tab_pane_count, prev_tab_count, &full_mask, &chrome_mask, &mouse_rep_mask)
       relayout_workspace(ws, cfg, &fe, cur_w, cur_h, pb_scale)
+      rebuild_search_if_open(ws, ui)
       last_tab_sig = tab_titles_sig(ws)
       full_mask = 3
       chrome_mask = 3

@@ -13,9 +13,6 @@ A fast terminal emulator written in [H](https://github.com/hlangdev/h-lang), wit
 
 Runs natively on **Wayland** and **X11** on any GPU (NVIDIA, AMD, Intel, or software).
 
-> [!NOTE]
-> **Developer's Note:** AI was used throughout development of this project.
-
 ## Install
 
 With [Homebrew](https://brew.sh) (Linux):

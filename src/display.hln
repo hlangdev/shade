@@ -3029,7 +3029,7 @@ end
 
 @[nogc]
 def wl_disp_present_damage(w: Ptr[WlDisp], dmg_x: I32, dmg_y: I32, dmg_w: I32, dmg_h: I32) -> Bool
-  if !w.connected or w.surface_id == 0 or w.phys_w <= 0 or w.phys_h <= 0
+  if !w.connected or w.closed or w.surface_id == 0 or w.phys_w <= 0 or w.phys_h <= 0
     return false
   end
   idx = w.back_idx
@@ -3109,15 +3109,14 @@ def wl_disp_present_damage(w: Ptr[WlDisp], dmg_x: I32, dmg_y: I32, dmg_w: I32, d
   end
 
   # Keep xdg_surface window geometry aligned to logical size
-  if w.xdg_surface_id != 0 and (dest_w != w.geom_w or dest_h != w.geom_h)
+  update_geometry = w.xdg_surface_id != 0 and (dest_w != w.geom_w or dest_h != w.geom_h)
+  if update_geometry
     sg = d_msg_begin(&m, w.xdg_surface_id, 3)
     d_msg_u32(&m, 0)
     d_msg_u32(&m, 0)
     d_msg_u32(&m, dest_w.to_u32)
     d_msg_u32(&m, dest_h.to_u32)
     d_msg_end(&m, sg, 3)
-    w.geom_w = dest_w
-    w.geom_h = dest_h
   end
 
   # wl_surface.damage_buffer (v4+, opcode 9) or wl_surface.damage (opcode 2)
@@ -3162,10 +3161,9 @@ def wl_disp_present_damage(w: Ptr[WlDisp], dmg_x: I32, dmg_y: I32, dmg_w: I32, d
     d_msg_end(&m, sd, 2)
   end
 
+  cb_id: U32 = 0
   if !w.frame_pending
     cb_id = wl_disp_alloc_id(w)
-    w.frame_cb_id = cb_id
-    w.frame_pending = true
     sf = d_msg_begin(&m, w.surface_id, 3)
     d_msg_u32(&m, cb_id)
     d_msg_end(&m, sf, 3)
@@ -3175,6 +3173,20 @@ def wl_disp_present_damage(w: Ptr[WlDisp], dmg_x: I32, dmg_y: I32, dmg_w: I32, d
   sc = d_msg_begin(&m, w.surface_id, 6)
   d_msg_end(&m, sc, 6)
 
+  # A failed send may have written only part of the request batch.
+  # No release or frame callback can be relied on after that.
+  if !d_send_msg(w.fd, &m, -1)
+    w.closed = true
+    return false
+  end
+  if update_geometry
+    w.geom_w = dest_w
+    w.geom_h = dest_h
+  end
+  if cb_id != 0
+    w.frame_cb_id = cb_id
+    w.frame_pending = true
+  end
   w.buf_busy[idx] = true
   other: Usize = 1 - idx
   if !w.buf_busy[other]
@@ -3182,15 +3194,12 @@ def wl_disp_present_damage(w: Ptr[WlDisp], dmg_x: I32, dmg_y: I32, dmg_w: I32, d
   end
   w.needs_redraw = false
   w.surface_invalid = false
-  sent = d_send_msg(w.fd, &m, -1)
-  if sent and !w.mapped_once
-    w.mapped_once = true
-  end
-  if sent and w.mapped_once and w.want_fullscreen and !w.fullscreen and w.fs_retries < 4
+  w.mapped_once = true
+  if w.want_fullscreen and !w.fullscreen and w.fs_retries < 4
     w.fs_retries = w.fs_retries + 1
     wl_disp_send_fullscreen(w, true)
   end
-  sent
+  true
 end
 
 @[nogc]
@@ -4851,7 +4860,17 @@ end
 @[nogc]
 def disp_has_pending_events(w: Ptr[DispWindow]) -> Bool
   if w.backend == hlev.DisplayBackend.wayland
-    return w.wl.recv_len > 0 or w.wl.shm_dirty
+    if w.wl.shm_dirty
+      return true
+    end
+    # A partial event needs another socket read, not a zero-timeout poll.
+    rb_opt = w.wl.recv_buf
+    if rb_opt == nil or w.wl.recv_len < 8
+      return false
+    end
+    rb: Ptr[U8] = rb_opt
+    msg_size = (d_get_u32(rb, 4) >> 16).to_usize
+    return msg_size >= 8 and msg_size <= w.wl.recv_len
   elsif w.backend == hlev.DisplayBackend.x11
     dpy_opt = w.x11.display
     if dpy_opt != nil and w.x11.fn_pending != nil

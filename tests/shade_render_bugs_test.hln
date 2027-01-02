@@ -17,6 +17,7 @@ import "telemetry" as telmod
 import "term" as termmod
 import "workspace" as wsmod
 
+extern "C" def rt_socketpair(domain: I32, kind: I32, protocol: I32, fds: Ptr[I32]) -> I32 = "socketpair"
 extern "C" def rt_setenv(name: Ptr[U8], val: Ptr[U8], overwrite: I32) -> I32 = "setenv"
 extern "C" def rt_unsetenv(name: Ptr[U8]) -> I32 = "unsetenv"
 
@@ -437,6 +438,73 @@ def test_render_pane_clipping_widgets_and_scrollbar() -> Void
   test.assert_eq_i64(pixels[(oy * bw + ox + 3 * cw).to_usize].to_i64, (0xFF000000 | cfg.cursor_bg).to_i64, "wide continuation cell under block cursor")
 
   fnt.sf_free(px_opt)
+end
+
+def test_wayland_pending_requires_a_complete_event() -> Void
+  dw = disp.disp_empty()
+  dw.backend = hlev.DisplayBackend.wayland
+  rb = StaticArray[U8, 20].zero()
+  dw.wl.recv_buf = &rb[0]
+  disp.d_put_u32(&rb[0], 0, 100)
+  disp.d_put_u32(&rb[0], 4, 12 << 16)
+  dw.wl.recv_len = 7
+  test.assert(!disp.disp_has_pending_events(&dw), "partial Wayland header can wait for input")
+  dw.wl.recv_len = 11
+  test.assert(!disp.disp_has_pending_events(&dw), "partial Wayland payload can wait for input")
+  dw.wl.shm_dirty = true
+  test.assert(disp.disp_has_pending_events(&dw), "SHM work is independent of partial input")
+  dw.wl.shm_dirty = false
+  dw.wl.recv_len = 12
+  test.assert(disp.disp_has_pending_events(&dw), "complete Wayland event is ready")
+
+  # A complete event followed by half a header leaves only the fragment.
+  dw.wl.recv_len = 16
+  disp.wl_disp_parse_recv_buf(&dw.wl, &rb[0])
+  test.assert_eq_i64(dw.wl.recv_len.to_i64, 4, "partial next header remains buffered")
+  test.assert(!disp.disp_has_pending_events(&dw), "trailing fragment must not force zero-timeout polling")
+end
+
+def test_wayland_present_commits_state_only_after_send() -> Void
+  w = disp.wl_disp_empty()
+  w.connected = true
+  w.surface_id = 10
+  w.xdg_surface_id = 11
+  w.phys_w = 100
+  w.phys_h = 100
+  w.logical_w = 100
+  w.logical_h = 100
+  w.buf_ids[0] = 100
+  w.buf_ids[1] = 101
+  w.needs_redraw = true
+  w.surface_invalid = true
+  fds = StaticArray[I32, 2].zero()
+  if rt_socketpair(disp.disp_af_unix, disp.disp_sock_stream, 0, &fds[0]) != 0
+    test.assert(false, "create local Wayland socket pair")
+    return
+  end
+  w.fd = fds[0]
+  test.assert(disp.wl_disp_present(&w), "send frame to the open peer")
+  test.assert(w.buf_busy[0] and w.back_idx == 1, "successful send rotates buffers")
+  test.assert(w.frame_pending and w.mapped_once, "successful send publishes frame callback")
+  test.assert(!w.needs_redraw and !w.surface_invalid, "successful send clears redraw flags")
+  test.assert_eq_i64(w.geom_w.to_i64, 100, "sent geometry is recorded")
+
+  # Release the first buffer so an incorrect rotation on failure is observable.
+  payload = StaticArray[U8, 4].zero()
+  disp.wl_disp_handle_event(&w, w.frame_cb_id, 0, &payload[0], 4)
+  disp.wl_disp_handle_event(&w, w.buf_ids[0], 0, &payload[0], 0)
+  test.assert(!w.buf_busy[0] and !w.frame_pending, "first frame is complete")
+  _ = disp.d_close(fds[1])
+  w.needs_redraw = true
+  w.surface_invalid = true
+  w.logical_w = 120
+  test.assert(!disp.wl_disp_present(&w), "closed Wayland peer fails present")
+  test.assert(w.closed, "a failed frame send closes the display")
+  test.assert(!w.buf_busy[1] and w.back_idx == 1, "unsent buffer stays free")
+  test.assert(!w.frame_pending and w.frame_cb_id == 0, "no callback expected for an unsent frame")
+  test.assert(w.needs_redraw and w.surface_invalid, "failure preserves redraw flags")
+  test.assert_eq_i64(w.geom_w.to_i64, 100, "unsent geometry is not recorded")
+  _ = disp.d_close(fds[0])
 end
 
 def test_wayland_double_buffer_busy_repeat_and_clipboard() -> Void

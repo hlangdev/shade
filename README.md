@@ -12,7 +12,7 @@
 </p>
 </div>
 
-A fast terminal emulator written in [H](https://github.com/hlangdev/h-lang), with Ghostty-style config, Nerd Font icons, a built-in shell prompt, and a status bar for your directory, git branch, and active command.
+A fast terminal emulator written in [H](https://github.com/hlangdev/H), with Ghostty-style config, Nerd Font icons, a built-in shell prompt, and a status bar for your directory, git branch, and active command.
 
 Runs natively on **Wayland** and **X11** on any GPU (NVIDIA, AMD, Intel, or software).
 
@@ -31,7 +31,7 @@ With `hlpkg` (binary + Linux desktop entry):
 hlpkg install hlangdev/shade
 ```
 
-With `curl` (Linux or FreeBSD, requires [`hlc`](https://github.com/hlangdev/h-lang); builds `shade` and registers the desktop entry and icon):
+With `curl` (Linux or FreeBSD, requires [`hlc`](https://github.com/hlangdev/H); builds `shade` and registers the desktop entry and icon):
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/hlangdev/shade/main/scripts/install.sh | sh
@@ -39,7 +39,7 @@ curl -fsSL https://raw.githubusercontent.com/hlangdev/shade/main/scripts/install
 
 Pass `-s -- --prefix=<dir>`, `--ref=<tag>`, or `--sha256=<hex>` to customize the install prefix or verify a pinned source tarball.
 
-Or build from source (requires [`hlc`](https://github.com/hlangdev/h-lang)):
+Or build from source (requires [`hlc`](https://github.com/hlangdev/H)):
 
 ```sh
 make build

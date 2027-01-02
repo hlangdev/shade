@@ -202,7 +202,7 @@ main() {
     fi
     if ! find_hlc >/dev/null 2>&1; then
       printf 'install.sh: hlc compiler not found in PATH or %s/.local/bin.\n' "$HOME" >&2
-      printf 'Install H first (https://github.com/hlangdev/h-lang), or on Linux Homebrew run:\n' >&2
+      printf 'Install H first (https://github.com/hlangdev/H), or on Linux Homebrew run:\n' >&2
       printf '  brew trust hlangdev/hlang && brew install hlangdev/hlang/shade\n' >&2
       exit 1
     fi

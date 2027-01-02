@@ -2,7 +2,11 @@
 
 All notable changes to `shade` are documented in this file.
 
-## [Unreleased]
+## [0.1.6] - 2027-01-01
+
+### Added
+- Pure-H Kitty Graphics Protocol inline image support (`src/kitty_gfx.hln`, wired in `src/term.hln`, `src/workspace.hln`, and `src/render.hln`): decodes PNG (`f=100`, all 5 scanline filters), RGBA (`f=32`), and RGB (`f=24`) payloads with optional zlib decompression (`o=z`), direct (`t=d`) and file-path (`t=f` / `t=t`) transfer, multi-chunk streaming (`m=1`/`m=0`), queries (`a=q`), deletion (`a=d`), scrollback-tracked placements, `CSI 14/16/18 t` cell/window pixel queries, and area-averaged downsampling with premultiplied ARGB compositing (enabling `fastfetch --logo-type kitty` / `kitty-direct`), covered by unit and pixel-readback tests in `tests/shade_test.hln`.
+- Added an H Crimson showcase screenshot (`assets/shade-screenshot.png`) to `README.md`.
 
 ### Fixed
 - Selected legible foreground colors (`pick_pill_fg` and `ensure_fg_contrast`) for status-bar OS, git, project, telemetry, and right-side readout badges so light themes (`h-daylight`, `hv-daylight`) and dark OS accents (such as FreeBSD, Debian, Fedora, and Gentoo) maintain readable contrast without altering bright pastel pills on dark themes (`src/render.hln`, `tests/shade_render_bugs_test.hln`).
@@ -10,6 +14,9 @@ All notable changes to `shade` are documented in this file.
 - Emitted `U+FFFD` when `ESC` interrupts an incomplete multi-byte UTF-8 sequence in ground state, matching existing control-byte interruption handling (`src/term.hln`, `tests/shade_core_bugs_test.hln`).
 - Kept active search bars, selection drags, scrollbar drags, URL hover state, context menus, and mouse-reporting flags alive when an unrelated background tab or split pane exits (`reconcile_ui_after_reap` in `src/main.hln`).
 - Updated `--help` output to list all built-in theme presets (`h-obsidian`, `h-daylight`, `hv-midnight`, `hv-daylight`) and supported CLI aliases (`-x`, `-T`, `--working-directory`, `--app-id`, `--`) (`src/main.hln`).
+
+### Changed
+- Updated copyright notices to `The H Project Contributors` (`2027`) and added `CONTRIBUTING.md` and `SECURITY.md`.
 
 ## [0.1.5] - 2026-12-30
 

@@ -7,6 +7,9 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-BSD--3--Clause-green.svg" alt="License: BSD-3-Clause" /></a>
 </p>
 <p><strong>Linux and FreeBSD only for now</strong></p>
+<p>
+  <img src="assets/shade-screenshot.png" alt="Shade terminal emulator with H Crimson theme, split panes, Kitty graphics, and live status bar" width="100%" />
+</p>
 </div>
 
 A fast terminal emulator written in [H](https://github.com/hlangdev/h-lang), with Ghostty-style config, Nerd Font icons, a built-in shell prompt, and a status bar for your directory, git branch, and active command.
@@ -54,6 +57,7 @@ Launch **Shade** from your Applications menu, or run `shade` in a terminal (`noh
 ## Features
 
 - Native Wayland and X11 support on any GPU (`--backend=wayland` or `--backend=x11`), with background opacity (`background-opacity`) and partial dirty-row redraws
+- Kitty Graphics Protocol inline images (PNG, zlib-compressed RGBA/RGB, chunked transfers, `fastfetch --logo-type kitty` / `kitty-direct`, and cell-size `CSI 16 t` queries)
 - Built-in minimal floating-icon shell prompt for `bash` and `zsh` (OS icon, directory, git branch, live CPU/RAM/temperature telemetry, and `❯` input line) with zero external prompt tools required
 - Optional right-aligned sparkline HUD or status-bar hardware widgets (`Ctrl+Shift+H` to cycle)
 - Built-in status bar (`bottom`, `top`, or `none`) showing the active directory, git branch, running process, and optional OS icon

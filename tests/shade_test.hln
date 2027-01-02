@@ -5,15 +5,19 @@
 # scrollback bounds, wheel accumulation, alt-screen/mouse forwarding, HiDPI
 # physical-vs-logical scaling, Ghostty config parsing, OS/CWD/git probe, telemetry.
 
+import "std/base64" as b64
+import "std/str" as str
 import "std/test" as test
 import "config" as cfgmod
 import "font" as fnt
+import "kitty_gfx" as kgfx
 import "pty" as ptymod
 import "render" as rnd
 import "scale" as scl
 import "sysprobe" as sp
 import "telemetry" as telmod
 import "term" as termmod
+import "workspace" as wsmod
 
 def feed_esc(t: termmod.Terminal, s: String) -> Void
   b: U8 = 27
@@ -480,4 +484,100 @@ def test_h_crimson_theme_and_fontconfig() -> Void
 
   fc_mono = fnt.sf_fontconfig_match("monospace:style=Regular", "")
   test.assert(fc_mono != nil, "fontconfig resolves monospace")
+end
+
+def feed_kitty_apc(t: termmod.Terminal, body: String) -> Void
+  feed_esc(t, "_G" + body)
+  feed_esc(t, "\\")
+end
+
+def test_kitty_graphics_png_zlib_and_render() -> Void
+  t = termmod.Terminal.new(60, 20, 100)
+  t.cell_w = 9
+  t.cell_h = 18
+
+  # Query action replies OK without mutating image store
+  feed_kitty_apc(t, "i=31,s=1,v=1,a=q,t=d,f=24;AAAA")
+  rep = termmod.term_take_reply(t)
+  test.assert(str.contains(rep, "i=31;OK"), "kitty query returns OK")
+  test.assert_eq_i64(t.kitty.images.len.to_i64, 0, "query stores no images")
+
+  # XTWINOPS CSI 16 t reports cell pixel dimensions
+  feed_esc(t, "[16t")
+  c16 = termmod.term_take_reply(t)
+  test.assert(str.contains(c16, "[6;18;9t"), "CSI 16t reports cell pixels")
+
+  # Multi-chunk 2x2 solid red RGB (f=24) transmit and display
+  rgb = Array[U8].new()
+  k: I32 = 0
+  while k < 4
+    rgb.push(220)
+    rgb.push(20)
+    rgb.push(60)
+    k += 1
+  end
+  enc = b64.encode(rgb.as_slice)
+  half = enc.len / 2
+  feed_kitty_apc(t, "a=T,f=24,s=2,v=2,c=4,r=2,i=7,m=1;" + enc.slice(0, half).to_string)
+  test.assert_eq_i64(t.kitty.placements.len.to_i64, 0, "incomplete chunk does not place yet")
+  feed_kitty_apc(t, "m=0;" + enc.slice(half, enc.len).to_string)
+  test.assert_eq_i64(t.kitty.images.len.to_i64, 1, "chunked RGB image stored")
+  test.assert_eq_i64(t.kitty.placements.len.to_i64, 1, "chunked RGB image placed")
+  test.assert_eq_i64(t.cur_y.to_i64, 1, "cursor advances r-1 rows")
+  test.assert_eq_i64(t.cur_x.to_i64, 4, "cursor advances c cols")
+
+  # PNG file decode via t=f (kitty-direct) using repo asset
+  b64_png = b64.encode_str("assets/shade-logo.png")
+  feed_kitty_apc(t, "a=T,f=100,t=f,c=8,r=4,i=9,q=2;" + b64_png)
+  img9_opt = kgfx.kitty_find_image(t.kitty, 9)
+  test.assert(img9_opt != nil, "PNG file decoded via kitty-direct")
+  if img9_opt != nil
+    img9: kgfx.KittyImage = img9_opt
+    test.assert(img9.width > 0 and img9.height > 0, "decoded PNG has positive dimensions")
+  end
+
+  # Verify render_frame actually composites non-background red image pixels
+  cfg = cfgmod.Config.new()
+  cfgmod.apply_theme_preset(cfg, "h-crimson")
+  os_id = sp.OsIdentity.new()
+  tel = telmod.Telemetry.new()
+  fe = fnt.TermFont.zero()
+  _ = fnt.term_font_init(&fe, cfg.font_family, cfg.font_size)
+  ws = wsmod.Workspace.new("/bin/sh", "", 100, os_id, cfg)
+  tab = wsmod.Tab.new()
+  pane = wsmod.Pane.new(1, 60, 20, 540, 360, 100, ptymod.Pty.new())
+  pane.term = t
+  tab.panes.push(pane)
+  ws.tabs.push(tab)
+  bw: I32 = 400
+  bh: I32 = 240
+  ay: I32 = 0
+  ah: I32 = bh
+  scl.scale_compute_pane_area(bw, bh, fe.cell_h, scl.scale_base, ws.tabs.len, cfg.status_bar, &ay, &ah)
+  wsmod.ws_layout(ws, fe.cell_w, fe.cell_h, 0, ay, bw, ah, cfg.padding_x, cfg.padding_y, scl.scale_base)
+  px_opt = fnt.sf_calloc((bw * bh).to_usize, 4)
+  test.assert(px_opt != nil, "render buffer allocated")
+  if px_opt != nil
+    pixels = bitcast[Ptr[U32]](px_opt)
+    rnd.render_frame(&fe, pixels, bw, bh, ws, cfg, os_id, tel, true, scl.scale_base, cfg.font_size)
+    red_hits: I32 = 0
+    pi: I32 = 0
+    while pi < bw * bh
+      p = pixels[pi.to_usize]
+      pr = ((p >> 16) & 0xFF).to_i32
+      pg = ((p >> 8) & 0xFF).to_i32
+      if pr >= 200 and pg <= 40
+        red_hits += 1
+      end
+      pi += 1
+    end
+    test.assert(red_hits > 100, "rendered frame contains Kitty RGB image pixels")
+    fnt.sf_free(px_opt)
+  end
+  fnt.term_font_close(&fe)
+
+  # Delete all placements and free image store (d=A)
+  feed_kitty_apc(t, "a=d,d=A")
+  test.assert_eq_i64(t.kitty.placements.len.to_i64, 0, "d=A clears placements")
+  test.assert_eq_i64(t.kitty.images.len.to_i64, 0, "d=A frees images")
 end

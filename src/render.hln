@@ -6,6 +6,7 @@
 
 import "config" as cfgmod
 import "font" as fnt
+import "kitty_gfx" as kgfx
 import "scale" as scl
 import "sysprobe" as sp
 import "telemetry" as telmod
@@ -934,6 +935,200 @@ def render_search_bar(
   damage_union(dmg, g.x, g.y, g.w + s3, g.h + s3)
 end
 
+def render_kitty_placements(
+  pixels: Ptr[U32],
+  buf_w: I32,
+  buf_h: I32,
+  t: termmod.Terminal,
+  ox: I32,
+  oy: I32,
+  cw: I32,
+  ch: I32,
+  clip_x0: I32,
+  clip_y0: I32,
+  clip_x1: I32,
+  clip_y1: I32,
+  under_text: Bool
+) -> Void
+  if t.kitty.placements.len == 0 or buf_w <= 0 or buf_h <= 0
+    return
+  end
+  top_abs: I32 = 0
+  if !t.in_alt_screen
+    top_abs = t.total_scrolled - t.view_offset
+  end
+
+  pi: Usize = 0
+  while pi < t.kitty.placements.len
+    pl = t.kitty.placements[pi]
+    pi += 1
+    if pl.in_alt != t.in_alt_screen
+      next
+    end
+    if under_text and pl.z_index >= 0
+      next
+    end
+    if !under_text and pl.z_index < 0
+      next
+    end
+
+    img_opt = kgfx.kitty_find_image(t.kitty, pl.image_id)
+    if img_opt == nil
+      next
+    end
+    img: kgfx.KittyImage = img_opt
+    if img.width <= 0 or img.height <= 0
+      next
+    end
+
+    sy = pl.abs_row - top_abs
+    box_x = ox + pl.col * cw + pl.x_off
+    box_y = oy + sy * ch + pl.y_off
+    box_w = pl.cols * cw
+    box_h = pl.rows * ch
+    if box_w <= 0 or box_h <= 0
+      next
+    end
+
+    # Fit image inside the placement box while preserving aspect ratio
+    dst_w = box_w
+    dst_h = box_h
+    lhs = img.width.to_i64 * box_h.to_i64
+    rhs = img.height.to_i64 * box_w.to_i64
+    if lhs > rhs
+      dst_h = ((box_w.to_i64 * img.height.to_i64 + (img.width.to_i64 / 2)) / img.width.to_i64).to_i32
+    elsif rhs > lhs
+      dst_w = ((box_h.to_i64 * img.width.to_i64 + (img.height.to_i64 / 2)) / img.height.to_i64).to_i32
+    end
+    if dst_w < 1
+      dst_w = 1
+    end
+    if dst_h < 1
+      dst_h = 1
+    end
+    dst_x = box_x + (box_w - dst_w) / 2
+    dst_y = box_y + (box_h - dst_h) / 2
+
+    dx0 = dst_x
+    dy0 = dst_y
+    dx1 = dst_x + dst_w
+    dy1 = dst_y + dst_h
+    if dx0 < clip_x0
+      dx0 = clip_x0
+    end
+    if dy0 < clip_y0
+      dy0 = clip_y0
+    end
+    if dx1 > clip_x1
+      dx1 = clip_x1
+    end
+    if dy1 > clip_y1
+      dy1 = clip_y1
+    end
+    if dx0 >= dx1 or dy0 >= dy1
+      next
+    end
+
+    rgba = img.rgba
+    sw = img.width
+    sh = img.height
+    downscale = (sw > dst_w or sh > dst_h)
+
+    py = dy0
+    while py < dy1
+      ly = py - dst_y
+      row_base = (py * buf_w).to_usize
+      if downscale
+        sy0 = ((ly.to_i64 * sh.to_i64) / dst_h.to_i64).to_i32
+        sy1 = (((ly + 1).to_i64 * sh.to_i64 + dst_h.to_i64 - 1) / dst_h.to_i64).to_i32
+        if sy1 <= sy0
+          sy1 = sy0 + 1
+        end
+        if sy1 > sh
+          sy1 = sh
+        end
+        px = dx0
+        while px < dx1
+          lx = px - dst_x
+          sx0 = ((lx.to_i64 * sw.to_i64) / dst_w.to_i64).to_i32
+          sx1 = (((lx + 1).to_i64 * sw.to_i64 + dst_w.to_i64 - 1) / dst_w.to_i64).to_i32
+          if sx1 <= sx0
+            sx1 = sx0 + 1
+          end
+          if sx1 > sw
+            sx1 = sw
+          end
+          sum_r: U64 = 0
+          sum_g: U64 = 0
+          sum_b: U64 = 0
+          sum_a: U64 = 0
+          cnt: U64 = 0
+          ry = sy0
+          while ry < sy1
+            rx = sx0
+            while rx < sx1
+              off = (ry * sw + rx).to_usize * 4
+              a_v = rgba[off + 3].to_u64
+              if a_v > 0
+                sum_r += rgba[off].to_u64 * a_v
+                sum_g += rgba[off + 1].to_u64 * a_v
+                sum_b += rgba[off + 2].to_u64 * a_v
+                sum_a += a_v
+              end
+              cnt += 1
+              rx += 1
+            end
+            ry += 1
+          end
+          if sum_a > 0 and cnt > 0
+            out_a = ((sum_a + cnt / 2) / cnt).to_u32
+            if out_a > 255
+              out_a = 255
+            end
+            out_r = ((sum_r + sum_a / 2) / sum_a).to_u32
+            out_g = ((sum_g + sum_a / 2) / sum_a).to_u32
+            out_b = ((sum_b + sum_a / 2) / sum_a).to_u32
+            if out_r > 255
+              out_r = 255
+            end
+            if out_g > 255
+              out_g = 255
+            end
+            if out_b > 255
+              out_b = 255
+            end
+            rgb = (out_r << 16) | (out_g << 8) | out_b
+            fnt.blend_pixel(pixels, row_base + px.to_usize, rgb, out_a)
+          end
+          px += 1
+        end
+      else
+        # 1:1 or upscaled nearest/bilinear sample
+        src_y = ((ly.to_i64 * sh.to_i64) / dst_h.to_i64).to_i32
+        if src_y >= sh
+          src_y = sh - 1
+        end
+        px = dx0
+        while px < dx1
+          lx = px - dst_x
+          src_x = ((lx.to_i64 * sw.to_i64) / dst_w.to_i64).to_i32
+          if src_x >= sw
+            src_x = sw - 1
+          end
+          off = (src_y * sw + src_x).to_usize * 4
+          a_v = rgba[off + 3].to_u32
+          if a_v > 0
+            rgb = (rgba[off].to_u32 << 16) | (rgba[off + 1].to_u32 << 8) | rgba[off + 2].to_u32
+            fnt.blend_pixel(pixels, row_base + px.to_usize, rgb, a_v)
+          end
+          px += 1
+        end
+      end
+      py += 1
+    end
+  end
+end
+
 def render_pane_full(
   fe: Ptr[fnt.TermFont],
   pixels: Ptr[U32],
@@ -976,6 +1171,18 @@ def render_pane_full(
   end
   clear_mask: U8 = 3 - buf_bit
   do_full = force_full or ((t.full_dirty_mask & buf_bit) != 0)
+  if !do_full and t.kitty.placements.len > 0
+    # When inline images are present, any dirty row triggers a clean pane repaint
+    # so image pixels and adjacent text stay strictly synchronized.
+    dy_chk: I32 = 0
+    while dy_chk < t.rows and dy_chk < t.row_dirty.len.to_i32
+      if (t.row_dirty[dy_chk.to_usize] & buf_bit) != 0
+        do_full = true
+        break
+      end
+      dy_chk += 1
+    end
+  end
 
   pane_x0 = px
   pane_y0 = py
@@ -1055,6 +1262,10 @@ def render_pane_full(
     if oy < inner_y0
       oy = inner_y0
     end
+  end
+
+  if do_full and t.kitty.placements.len > 0
+    render_kitty_placements(pixels, buf_w, buf_h, t, ox, oy, cw, ch, inner_x0, inner_y0, inner_x1, inner_y1, true)
   end
 
   any_row_drawn = false
@@ -1305,6 +1516,10 @@ def render_pane_full(
   while y < t.row_dirty.len.to_i32
     t.row_dirty[y.to_usize] = t.row_dirty[y.to_usize] & clear_mask
     y += 1
+  end
+
+  if (do_full or any_row_drawn) and t.kitty.placements.len > 0
+    render_kitty_placements(pixels, buf_w, buf_h, t, ox, oy, cw, ch, inner_x0, inner_y0, inner_x1, inner_y1, false)
   end
 
   if do_full

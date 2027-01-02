@@ -1,0 +1,1108 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2027 The H Project Contributors
+#
+# Kitty Graphics Protocol (APC ESC _ G ... ESC \) image store, pure-H PNG /
+# zlib / RGB / RGBA decoder, chunked transfer accumulator, and cell placement
+# management for Shade.
+
+import "std/base64" as b64
+import "std/compress/flate" as flate
+import "std/fs" as fs
+import "std/result" as res
+import "std/str" as str
+
+const kitty_max_images: Usize = 64
+const kitty_max_placements: Usize = 256
+const kitty_max_dim: I32 = 4096
+const kitty_max_img_bytes: Usize = 33554432
+const kitty_max_store_bytes: Usize = 67108864
+const kitty_max_b64_bytes: Usize = 25165824
+const kitty_max_file_bytes: I64 = 16777216
+
+class KittyImage
+  id: U32
+  width: I32
+  height: I32
+  rgba: Array[U8]
+
+  def initialize(id: U32, width: I32, height: I32, rgba: Array[U8])
+    @id = id
+    @width = width
+    @height = height
+    @rgba = rgba
+  end
+end
+
+class KittyPlacement
+  image_id: U32
+  placement_id: U32
+  abs_row: I32
+  col: I32
+  cols: I32
+  rows: I32
+  x_off: I32
+  y_off: I32
+  z_index: I32
+  in_alt: Bool
+
+  def initialize(
+    image_id: U32,
+    placement_id: U32,
+    abs_row: I32,
+    col: I32,
+    cols: I32,
+    rows: I32,
+    x_off: I32,
+    y_off: I32,
+    z_index: I32,
+    in_alt: Bool
+  )
+    @image_id = image_id
+    @placement_id = placement_id
+    @abs_row = abs_row
+    @col = col
+    @cols = cols
+    @rows = rows
+    @x_off = x_off
+    @y_off = y_off
+    @z_index = z_index
+    @in_alt = in_alt
+  end
+end
+
+struct KittyExecOutcome
+  placed: Bool
+  move_cursor: Bool
+  cols: I32
+  rows: I32
+  changed: Bool
+  reply: String
+  image_id: U32
+  placement_id: U32
+  x_off: I32
+  y_off: I32
+  z_index: I32
+end
+
+def outcome_noop() -> KittyExecOutcome
+  KittyExecOutcome.new(false, false, 0, 0, false, "", 0, 0, 0, 0, 0)
+end
+
+class KittyState
+  images: Array[KittyImage]
+  placements: Array[KittyPlacement]
+  next_auto_id: U32
+  total_bytes: Usize
+
+  # Chunked transfer accumulator (m=1 ... m=0)
+  in_chunk: Bool
+  chunk_action: U8
+  chunk_format: I32
+  chunk_medium: U8
+  chunk_compress: U8
+  chunk_id: U32
+  chunk_pid: U32
+  chunk_src_w: I32
+  chunk_src_h: I32
+  chunk_cols: I32
+  chunk_rows: I32
+  chunk_x_off: I32
+  chunk_y_off: I32
+  chunk_quiet: I32
+  chunk_no_cursor: Bool
+  chunk_z: I32
+  chunk_data: Array[U8]
+  chunk_overflowed: Bool
+
+  def initialize()
+    @images = Array[KittyImage].new()
+    @placements = Array[KittyPlacement].new()
+    @next_auto_id = 1
+    @total_bytes = 0
+    @in_chunk = false
+    @chunk_action = 0
+    @chunk_format = 32
+    @chunk_medium = 100 # 'd'
+    @chunk_compress = 0
+    @chunk_id = 0
+    @chunk_pid = 0
+    @chunk_src_w = 0
+    @chunk_src_h = 0
+    @chunk_cols = 0
+    @chunk_rows = 0
+    @chunk_x_off = 0
+    @chunk_y_off = 0
+    @chunk_quiet = 0
+    @chunk_no_cursor = false
+    @chunk_z = 0
+    @chunk_data = Array[U8].new()
+    @chunk_overflowed = false
+  end
+end
+
+def read_be_u32(buf: Slice[U8], off: Usize) -> U32
+  b0 = buf[off].to_u32
+  b1 = buf[off + 1].to_u32
+  b2 = buf[off + 2].to_u32
+  b3 = buf[off + 3].to_u32
+  (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+end
+
+def paeth_predictor(a: I32, b: I32, c: I32) -> U8
+  p = a + b - c
+  pa = p - a
+  if pa < 0
+    pa = -pa
+  end
+  pb = p - b
+  if pb < 0
+    pb = -pb
+  end
+  pc = p - c
+  if pc < 0
+    pc = -pc
+  end
+  if pa <= pb and pa <= pc
+    return (a & 0xFF).to_u8
+  elsif pb <= pc
+    return (b & 0xFF).to_u8
+  end
+  (c & 0xFF).to_u8
+end
+
+def zlib_decompress(data: Slice[U8], max_out: Usize) -> Result[Array[U8], String]
+  if data.len < 6
+    return Result[Array[U8], String].err("zlib stream too short")
+  end
+  cmf = data[0].to_u32
+  flg = data[1].to_u32
+  if (cmf & 0x0F) != 8
+    return Result[Array[U8], String].err("unsupported zlib method")
+  end
+  if ((cmf * 256 + flg) % 31) != 0
+    return Result[Array[U8], String].err("invalid zlib header check")
+  end
+  if (flg & 0x20) != 0
+    return Result[Array[U8], String].err("preset zlib dictionary unsupported")
+  end
+  # Raw DEFLATE stream sits between 2-byte header and 4-byte Adler-32 trailer.
+  raw = data.slice(2, data.len - 4)
+  flate.decompress_slice(raw, max_out)
+end
+
+def png_decode_rgba(data: Slice[U8]) -> Result[KittyImage, String]
+  if data.len < 33
+    return Result[KittyImage, String].err("png too short")
+  end
+  # 89 50 4E 47 0D 0A 1A 0A
+  if data[0] != 0x89 or data[1] != 0x50 or data[2] != 0x4E or data[3] != 0x47 or data[4] != 0x0D or data[5] != 0x0A or data[6] != 0x1A or data[7] != 0x0A
+    return Result[KittyImage, String].err("invalid png signature")
+  end
+
+  width: I32 = 0
+  height: I32 = 0
+  bit_depth: U8 = 0
+  color_type: U8 = 0
+  got_ihdr = false
+
+  idat = Array[U8].new()
+  plte = Array[U8].new()
+  trns = Array[U8].new()
+
+  pos: Usize = 8
+  while pos + 12 <= data.len
+    clen = read_be_u32(data, pos).to_usize
+    ctype = read_be_u32(data, pos + 4)
+    pos += 8
+    if pos + clen + 4 > data.len
+      return Result[KittyImage, String].err("truncated png chunk")
+    end
+
+    if ctype == 0x49484452 # IHDR
+      if clen != 13
+        return Result[KittyImage, String].err("invalid IHDR length")
+      end
+      w_u = read_be_u32(data, pos)
+      h_u = read_be_u32(data, pos + 4)
+      if w_u == 0 or h_u == 0 or w_u > kitty_max_dim.to_u32 or h_u > kitty_max_dim.to_u32
+        return Result[KittyImage, String].err("png dimensions out of range")
+      end
+      width = w_u.to_i32
+      height = h_u.to_i32
+      bit_depth = data[pos + 8]
+      color_type = data[pos + 9]
+      comp = data[pos + 10]
+      filt = data[pos + 11]
+      interlace = data[pos + 12]
+      if comp != 0 or filt != 0 or interlace != 0
+        return Result[KittyImage, String].err("unsupported png compression/interlace")
+      end
+      if bit_depth != 8 and bit_depth != 16
+        return Result[KittyImage, String].err("unsupported png bit depth")
+      end
+      if color_type == 3 and bit_depth != 8
+        return Result[KittyImage, String].err("unsupported indexed png bit depth")
+      end
+      if color_type != 0 and color_type != 2 and color_type != 3 and color_type != 4 and color_type != 6
+        return Result[KittyImage, String].err("unsupported png color type")
+      end
+      got_ihdr = true
+    elsif ctype == 0x504C5445 # PLTE
+      i: Usize = 0
+      while i < clen
+        plte.push(data[pos + i])
+        i += 1
+      end
+    elsif ctype == 0x74524E53 # tRNS
+      i: Usize = 0
+      while i < clen
+        trns.push(data[pos + i])
+        i += 1
+      end
+    elsif ctype == 0x49444154 # IDAT
+      if idat.len + clen > kitty_max_img_bytes
+        return Result[KittyImage, String].err("png IDAT exceeds size limit")
+      end
+      i: Usize = 0
+      while i < clen
+        idat.push(data[pos + i])
+        i += 1
+      end
+    elsif ctype == 0x49454E44 # IEND
+      break
+    end
+    pos += clen + 4
+  end
+
+  if !got_ihdr or idat.len == 0
+    return Result[KittyImage, String].err("missing png IHDR or IDAT")
+  end
+
+  channels: Usize = 4
+  if color_type == 0
+    channels = 1
+  elsif color_type == 2
+    channels = 3
+  elsif color_type == 3
+    channels = 1
+  elsif color_type == 4
+    channels = 2
+  elsif color_type == 6
+    channels = 4
+  end
+  bpc: Usize = 1
+  if bit_depth == 16
+    bpc = 2
+  end
+  bpp = channels * bpc
+  stride = width.to_usize * bpp
+  expected_raw = height.to_usize * (1 + stride)
+  if expected_raw > kitty_max_img_bytes
+    return Result[KittyImage, String].err("png raw image too large")
+  end
+
+  inflated_res = zlib_decompress(idat.as_slice, expected_raw + 1024)
+  raw = Array[U8].new()
+  match inflated_res
+  when .ok(v)
+    raw = v
+  when .err(e)
+    return Result[KittyImage, String].err(e)
+  end
+
+  if raw.len < expected_raw
+    return Result[KittyImage, String].err("truncated png scanlines")
+  end
+
+  # Reconstruct scanlines (prev and curr row buffers)
+  prev_row = Array[U8].new()
+  curr_row = Array[U8].new()
+  ri: Usize = 0
+  while ri < stride
+    prev_row.push(0)
+    curr_row.push(0)
+    ri += 1
+  end
+
+  out_len = width.to_usize * height.to_usize * 4
+  if out_len > kitty_max_img_bytes
+    return Result[KittyImage, String].err("png output exceeds pixel limit")
+  end
+  rgba = Array[U8].new()
+
+  y: I32 = 0
+  while y < height
+    src_off = y.to_usize * (1 + stride)
+    ftype = raw[src_off]
+    if ftype > 4
+      return Result[KittyImage, String].err("invalid png filter")
+    end
+    x: Usize = 0
+    while x < stride
+      v = raw[src_off + 1 + x].to_i32
+      a: I32 = 0
+      if x >= bpp
+        a = curr_row[x - bpp].to_i32
+      end
+      b = prev_row[x].to_i32
+      c: I32 = 0
+      if x >= bpp
+        c = prev_row[x - bpp].to_i32
+      end
+      recon: I32 = v
+      if ftype == 1
+        recon = (v + a) & 0xFF
+      elsif ftype == 2
+        recon = (v + b) & 0xFF
+      elsif ftype == 3
+        recon = (v + ((a + b) / 2)) & 0xFF
+      elsif ftype == 4
+        recon = (v + paeth_predictor(a, b, c).to_i32) & 0xFF
+      end
+      curr_row[x] = recon.to_u8
+      x += 1
+    end
+
+    # Convert reconstructed scanline to RGBA8
+    px: I32 = 0
+    while px < width
+      poff = px.to_usize * bpp
+      r_u: U8 = 0
+      g_u: U8 = 0
+      b_u: U8 = 0
+      a_u: U8 = 255
+      if color_type == 6
+        r_u = curr_row[poff]
+        g_u = curr_row[poff + bpc]
+        b_u = curr_row[poff + bpc * 2]
+        a_u = curr_row[poff + bpc * 3]
+      elsif color_type == 2
+        r_u = curr_row[poff]
+        g_u = curr_row[poff + bpc]
+        b_u = curr_row[poff + bpc * 2]
+        if trns.len >= 6 and bit_depth == 8
+          if r_u == trns[1] and g_u == trns[3] and b_u == trns[5]
+            a_u = 0
+          end
+        end
+      elsif color_type == 4
+        g_v = curr_row[poff]
+        r_u = g_v
+        g_u = g_v
+        b_u = g_v
+        a_u = curr_row[poff + bpc]
+      elsif color_type == 0
+        g_v = curr_row[poff]
+        r_u = g_v
+        g_u = g_v
+        b_u = g_v
+        if trns.len >= 2 and bit_depth == 8 and g_v == trns[1]
+          a_u = 0
+        end
+      elsif color_type == 3
+        pidx = curr_row[poff].to_usize
+        if pidx * 3 + 2 < plte.len
+          r_u = plte[pidx * 3]
+          g_u = plte[pidx * 3 + 1]
+          b_u = plte[pidx * 3 + 2]
+        end
+        if pidx < trns.len
+          a_u = trns[pidx]
+        end
+      end
+      rgba.push(r_u)
+      rgba.push(g_u)
+      rgba.push(b_u)
+      rgba.push(a_u)
+      px += 1
+    end
+
+    # Copy curr_row -> prev_row
+    ci: Usize = 0
+    while ci < stride
+      prev_row[ci] = curr_row[ci]
+      ci += 1
+    end
+    y += 1
+  end
+
+  Result[KittyImage, String].ok(KittyImage.new(0, width, height, rgba))
+end
+
+def kitty_parse_int(s: String, fallback: I32) -> I32
+  if s.len == 0
+    return fallback
+  end
+  neg = false
+  i: Usize = 0
+  if s[0] == 45 # '-'
+    neg = true
+    i = 1
+  end
+  if i >= s.len
+    return fallback
+  end
+  val: I64 = 0
+  while i < s.len
+    b = s[i]
+    if b < 48 or b > 57
+      return fallback
+    end
+    val = val * 10 + (b - 48).to_i64
+    if val > 2147483647
+      val = 2147483647
+    end
+    i += 1
+  end
+  if neg
+    return (-val).to_i32
+  end
+  val.to_i32
+end
+
+def kitty_parse_u32(s: String, fallback: U32) -> U32
+  v = kitty_parse_int(s, -1)
+  if v < 0
+    return fallback
+  end
+  v.to_u32
+end
+
+def kitty_strip_b64_ws(src: Slice[U8]) -> String
+  out = Array[U8].new()
+  i: Usize = 0
+  while i < src.len
+    b = src[i]
+    if b != 10 and b != 13 and b != 32 and b != 9
+      out.push(b)
+    end
+    i += 1
+  end
+  out.as_slice.to_string
+end
+
+def kitty_decode_b64(src: Slice[U8]) -> Result[Array[U8], String]
+  clean = kitty_strip_b64_ws(src)
+  if clean.len == 0
+    return Result[Array[U8], String].ok(Array[U8].new())
+  end
+  b64.decode_with(clean, false, false)
+end
+
+def kitty_find_image(st: KittyState, id: U32) -> KittyImage?
+  i: Usize = 0
+  while i < st.images.len
+    if st.images[i].id == id
+      return st.images[i]
+    end
+    i += 1
+  end
+  nil
+end
+
+def kitty_store_image(st: KittyState, img: KittyImage) -> U32
+  if img.id == 0
+    img.id = st.next_auto_id
+    st.next_auto_id += 1
+    if st.next_auto_id == 0
+      st.next_auto_id = 1
+    end
+  end
+
+  # Replace existing image with same ID if present
+  i: Usize = 0
+  while i < st.images.len
+    if st.images[i].id == img.id
+      if st.total_bytes >= st.images[i].rgba.len
+        st.total_bytes -= st.images[i].rgba.len
+      else
+        st.total_bytes = 0
+      end
+      st.images[i] = img
+      st.total_bytes += img.rgba.len
+      return img.id
+    end
+    i += 1
+  end
+
+  # Evict oldest images if over image count or byte budget
+  while st.images.len > 0 and (st.images.len >= kitty_max_images or st.total_bytes + img.rgba.len > kitty_max_store_bytes)
+    evict_id = st.images[0].id
+    if st.total_bytes >= st.images[0].rgba.len
+      st.total_bytes -= st.images[0].rgba.len
+    else
+      st.total_bytes = 0
+    end
+    next_imgs = Array[KittyImage].new()
+    j: Usize = 1
+    while j < st.images.len
+      next_imgs.push(st.images[j])
+      j += 1
+    end
+    st.images = next_imgs
+    # Also remove placements referencing the evicted image
+    next_pls = Array[KittyPlacement].new()
+    k: Usize = 0
+    while k < st.placements.len
+      if st.placements[k].image_id != evict_id
+        next_pls.push(st.placements[k])
+      end
+      k += 1
+    end
+    st.placements = next_pls
+  end
+
+  st.images.push(img)
+  st.total_bytes += img.rgba.len
+  img.id
+end
+
+def kitty_add_placement(st: KittyState, pl: KittyPlacement) -> Void
+  # Replace matching (image_id, placement_id) when placement_id > 0
+  if pl.placement_id > 0
+    i: Usize = 0
+    while i < st.placements.len
+      if st.placements[i].image_id == pl.image_id and st.placements[i].placement_id == pl.placement_id
+        st.placements[i] = pl
+        return
+      end
+      i += 1
+    end
+  end
+  if st.placements.len >= kitty_max_placements
+    next_pls = Array[KittyPlacement].new()
+    j: Usize = 1
+    while j < st.placements.len
+      next_pls.push(st.placements[j])
+      j += 1
+    end
+    st.placements = next_pls
+  end
+  st.placements.push(pl)
+end
+
+def kitty_clear_screen(st: KittyState, in_alt: Bool) -> Void
+  next_pls = Array[KittyPlacement].new()
+  i: Usize = 0
+  while i < st.placements.len
+    if st.placements[i].in_alt != in_alt
+      next_pls.push(st.placements[i])
+    end
+    i += 1
+  end
+  st.placements = next_pls
+end
+
+def kitty_clear_all(st: KittyState) -> Void
+  st.images = Array[KittyImage].new()
+  st.placements = Array[KittyPlacement].new()
+  st.total_bytes = 0
+  st.in_chunk = false
+  st.chunk_data = Array[U8].new()
+  st.chunk_overflowed = false
+end
+
+def kitty_wrap_apc(body: String) -> String
+  out = Array[U8].new()
+  out.push(27)
+  out.push(95) # '_'
+  out.push(71) # 'G'
+  i: Usize = 0
+  while i < body.len
+    out.push(body[i])
+    i += 1
+  end
+  out.push(27)
+  out.push(92) # '\'
+  out.as_slice.to_string
+end
+
+def kitty_format_reply(id: U32, pid: U32, ok_flag: Bool, err_msg: String, quiet: I32) -> String
+  if id == 0
+    return ""
+  end
+  if ok_flag
+    if quiet >= 1
+      return ""
+    end
+    if pid > 0
+      return kitty_wrap_apc("i=#{id},p=#{pid};OK")
+    end
+    return kitty_wrap_apc("i=#{id};OK")
+  end
+  if quiet >= 2
+    return ""
+  end
+  if pid > 0
+    return kitty_wrap_apc("i=#{id},p=#{pid};EINVAL:#{err_msg}")
+  end
+  kitty_wrap_apc("i=#{id};EINVAL:#{err_msg}")
+end
+
+def kitty_compute_cell_span(img_w: I32, img_h: I32, req_c: I32, req_r: I32, cell_w: I32, cell_h: I32, out_c: Ptr[I32], out_r: Ptr[I32]) -> Void
+  cw = cell_w
+  ch = cell_h
+  if cw < 1
+    cw = 9
+  end
+  if ch < 1
+    ch = 18
+  end
+  if req_c > 0 and req_r > 0
+    out_c.* = req_c
+    out_r.* = req_r
+    return
+  end
+  if req_c > 0
+    c = req_c
+    px_w = c.to_i64 * cw.to_i64
+    px_h = (px_w * img_h.to_i64 + (img_w.to_i64 / 2)) / img_w.to_i64
+    r = ((px_h + ch.to_i64 - 1) / ch.to_i64).to_i32
+    if r < 1
+      r = 1
+    end
+    out_c.* = c
+    out_r.* = r
+    return
+  end
+  if req_r > 0
+    r = req_r
+    px_h = r.to_i64 * ch.to_i64
+    px_w = (px_h * img_w.to_i64 + (img_h.to_i64 / 2)) / img_h.to_i64
+    c = ((px_w + cw.to_i64 - 1) / cw.to_i64).to_i32
+    if c < 1
+      c = 1
+    end
+    out_c.* = c
+    out_r.* = r
+    return
+  end
+  c = (img_w + cw - 1) / cw
+  r = (img_h + ch - 1) / ch
+  if c < 1
+    c = 1
+  end
+  if r < 1
+    r = 1
+  end
+  out_c.* = c
+  out_r.* = r
+end
+
+def kitty_decode_payload(
+  format: I32,
+  medium: U8,
+  compress: U8,
+  src_w: I32,
+  src_h: I32,
+  b64_payload: Slice[U8]
+) -> Result[KittyImage, String]
+  decoded_res = kitty_decode_b64(b64_payload)
+  raw_bytes = Array[U8].new()
+  match decoded_res
+  when .ok(v)
+    raw_bytes = v
+  when .err(e)
+    return Result[KittyImage, String].err(e)
+  end
+
+  # Load from file path when t=f or t=t
+  if medium == 102 or medium == 116 # 'f' or 't'
+    path = raw_bytes.as_slice.to_string
+    if path.len == 0 or fs.fs_has_nul(path)
+      return Result[KittyImage, String].err("invalid image path")
+    end
+    fsize_opt = fs.file_size(path)
+    if fsize_opt == nil
+      return Result[KittyImage, String].err("file not found")
+    end
+    fsize: I64 = fsize_opt
+    if fsize <= 0 or fsize > kitty_max_file_bytes
+      return Result[KittyImage, String].err("file size out of range")
+    end
+    fres = fs.read_bytes(path)
+    match fres
+    when .ok(fb)
+      raw_bytes = fb
+    when .err(e)
+      return Result[KittyImage, String].err(e)
+    end
+    if medium == 116 and str.contains(path, "tty-graphics-protocol")
+      _ = fs.remove(path)
+    end
+  elsif medium != 100 # not 'd'
+    return Result[KittyImage, String].err("unsupported transmission medium")
+  end
+
+  # Optional zlib decompression (o=z)
+  if compress == 122 # 'z'
+    zres = zlib_decompress(raw_bytes.as_slice, kitty_max_img_bytes)
+    match zres
+    when .ok(zv)
+      raw_bytes = zv
+    when .err(e)
+      return Result[KittyImage, String].err(e)
+    end
+  elsif compress != 0
+    return Result[KittyImage, String].err("unsupported compression")
+  end
+
+  if format == 100 # PNG
+    return png_decode_rgba(raw_bytes.as_slice)
+  end
+
+  if src_w <= 0 or src_h <= 0 or src_w > kitty_max_dim or src_h > kitty_max_dim
+    return Result[KittyImage, String].err("invalid raw dimensions")
+  end
+
+  px_count = src_w.to_usize * src_h.to_usize
+  if format == 32 # RGBA
+    need = px_count * 4
+    if need > kitty_max_img_bytes or raw_bytes.len < need
+      return Result[KittyImage, String].err("rgba payload size mismatch")
+    end
+    if raw_bytes.len == need
+      return Result[KittyImage, String].ok(KittyImage.new(0, src_w, src_h, raw_bytes))
+    end
+    rgba = Array[U8].new()
+    i: Usize = 0
+    while i < need
+      rgba.push(raw_bytes[i])
+      i += 1
+    end
+    return Result[KittyImage, String].ok(KittyImage.new(0, src_w, src_h, rgba))
+  elsif format == 24 # RGB
+    need = px_count * 3
+    if px_count * 4 > kitty_max_img_bytes or raw_bytes.len < need
+      return Result[KittyImage, String].err("rgb payload size mismatch")
+    end
+    rgba = Array[U8].new()
+    i: Usize = 0
+    while i < px_count
+      off = i * 3
+      rgba.push(raw_bytes[off])
+      rgba.push(raw_bytes[off + 1])
+      rgba.push(raw_bytes[off + 2])
+      rgba.push(255)
+      i += 1
+    end
+    return Result[KittyImage, String].ok(KittyImage.new(0, src_w, src_h, rgba))
+  end
+
+  Result[KittyImage, String].err("unsupported pixel format")
+end
+
+def kitty_delete(st: KittyState, del_key: U8, id: U32, pid: U32, cur_col: I32, cur_abs_row: I32, in_alt: Bool) -> Bool
+  free_data = (del_key >= 65 and del_key <= 90)
+  k = del_key
+  if free_data
+    k = del_key + 32
+  end
+  before_p = st.placements.len
+  before_i = st.images.len
+
+  if k == 97 or k == 0 # 'a'/'A' delete all visible placements
+    next_pls = Array[KittyPlacement].new()
+    i: Usize = 0
+    while i < st.placements.len
+      if st.placements[i].in_alt != in_alt
+        next_pls.push(st.placements[i])
+      end
+      i += 1
+    end
+    st.placements = next_pls
+    if free_data
+      st.images = Array[KittyImage].new()
+      st.total_bytes = 0
+    end
+  elsif k == 105 # 'i'/'I' delete by image id (+ optional placement id)
+    next_pls = Array[KittyPlacement].new()
+    i: Usize = 0
+    while i < st.placements.len
+      pl = st.placements[i]
+      match_id = (pl.image_id == id and (pid == 0 or pl.placement_id == pid))
+      if !match_id
+        next_pls.push(pl)
+      end
+      i += 1
+    end
+    st.placements = next_pls
+    if free_data and pid == 0
+      next_imgs = Array[KittyImage].new()
+      st.total_bytes = 0
+      j: Usize = 0
+      while j < st.images.len
+        if st.images[j].id != id
+          next_imgs.push(st.images[j])
+          st.total_bytes += st.images[j].rgba.len
+        end
+        j += 1
+      end
+      st.images = next_imgs
+    end
+  elsif k == 99 # 'c'/'C' delete intersecting cursor
+    next_pls = Array[KittyPlacement].new()
+    i: Usize = 0
+    while i < st.placements.len
+      pl = st.placements[i]
+      hit = (pl.in_alt == in_alt and cur_col >= pl.col and cur_col < pl.col + pl.cols and cur_abs_row >= pl.abs_row and cur_abs_row < pl.abs_row + pl.rows)
+      if !hit
+        next_pls.push(pl)
+      end
+      i += 1
+    end
+    st.placements = next_pls
+  end
+
+  (st.placements.len != before_p) or (st.images.len != before_i)
+end
+
+# Execute a Kitty Graphics Protocol APC payload (raw bytes after ESC _ G).
+def kitty_exec(
+  st: KittyState,
+  apc_bytes: Slice[U8],
+  cur_col: I32,
+  cur_abs_row: I32,
+  cell_w: I32,
+  cell_h: I32,
+  in_alt: Bool
+) -> KittyExecOutcome
+  if apc_bytes.len == 0
+    return outcome_noop()
+  end
+
+  # Split control header and optional ';' payload
+  semi: Isize = -1
+  i: Usize = 0
+  while i < apc_bytes.len
+    if apc_bytes[i] == 59 # ';'
+      semi = i.to_isize
+      break
+    end
+    i += 1
+  end
+
+  ctrl_len = apc_bytes.len
+  if semi >= 0
+    ctrl_len = semi.to_usize
+  end
+  ctrl_str = apc_bytes.slice(0, ctrl_len).to_string
+  payload_slice = apc_bytes.slice(apc_bytes.len, apc_bytes.len)
+  if semi >= 0 and (semi.to_usize + 1) < apc_bytes.len
+    payload_slice = apc_bytes.slice(semi.to_usize + 1, apc_bytes.len)
+  end
+
+  # Parse key=value pairs separated by ','
+  action: U8 = 116 # 't' default
+  has_action = false
+  format: I32 = 32
+  has_format = false
+  medium: U8 = 100 # 'd'
+  has_medium = false
+  compress: U8 = 0
+  id: U32 = 0
+  pid: U32 = 0
+  src_w: I32 = 0
+  src_h: I32 = 0
+  req_c: I32 = 0
+  req_r: I32 = 0
+  x_off: I32 = 0
+  y_off: I32 = 0
+  more: I32 = 0
+  quiet: I32 = 0
+  no_cursor = false
+  z_index: I32 = 0
+  del_key: U8 = 97 # 'a'
+
+  pos: Usize = 0
+  while pos < ctrl_str.len
+    comma = pos
+    while comma < ctrl_str.len and ctrl_str[comma] != 44 # ','
+      comma += 1
+    end
+    if comma > pos + 2 and ctrl_str[pos + 1] == 61 # '='
+      k = ctrl_str[pos]
+      v = ctrl_str.slice(pos + 2, comma).to_string
+      if k == 97 and v.len > 0 # 'a'
+        action = v[0]
+        has_action = true
+      elsif k == 102 # 'f'
+        format = kitty_parse_int(v, 32)
+        has_format = true
+      elsif k == 116 and v.len > 0 # 't'
+        medium = v[0]
+        has_medium = true
+      elsif k == 111 and v.len > 0 # 'o'
+        compress = v[0]
+      elsif k == 105 # 'i'
+        id = kitty_parse_u32(v, 0)
+      elsif k == 112 # 'p'
+        pid = kitty_parse_u32(v, 0)
+      elsif k == 115 # 's'
+        src_w = kitty_parse_int(v, 0)
+      elsif k == 118 # 'v'
+        src_h = kitty_parse_int(v, 0)
+      elsif k == 99 # 'c'
+        req_c = kitty_parse_int(v, 0)
+      elsif k == 114 # 'r'
+        req_r = kitty_parse_int(v, 0)
+      elsif k == 88 # 'X'
+        x_off = kitty_parse_int(v, 0)
+      elsif k == 89 # 'Y'
+        y_off = kitty_parse_int(v, 0)
+      elsif k == 109 # 'm'
+        more = kitty_parse_int(v, 0)
+      elsif k == 113 # 'q'
+        quiet = kitty_parse_int(v, 0)
+      elsif k == 67 # 'C'
+        no_cursor = kitty_parse_int(v, 0) != 0
+      elsif k == 122 # 'z'
+        z_index = kitty_parse_int(v, 0)
+      elsif k == 100 and v.len > 0 # 'd'
+        del_key = v[0]
+      end
+    end
+    pos = comma + 1
+  end
+
+  # Query action: respond OK immediately without mutating state
+  if action == 113 # 'q'
+    reply = kitty_format_reply(id, pid, true, "", quiet)
+    if reply.len == 0 and quiet == 0
+      reply = kitty_wrap_apc("i=#{id};OK")
+    end
+    return KittyExecOutcome.new(false, false, 0, 0, false, reply, id, pid, 0, 0, 0)
+  end
+
+  # Delete action
+  if action == 100 # 'd'
+    changed = kitty_delete(st, del_key, id, pid, cur_col, cur_abs_row, in_alt)
+    return KittyExecOutcome.new(false, false, 0, 0, changed, "", id, pid, 0, 0, 0)
+  end
+
+  # Put/display previously stored image
+  if action == 112 # 'p'
+    img_opt = kitty_find_image(st, id)
+    if img_opt == nil
+      reply = kitty_format_reply(id, pid, false, "ENOENT", quiet)
+      return KittyExecOutcome.new(false, false, 0, 0, false, reply, id, pid, 0, 0, 0)
+    end
+    img: KittyImage = img_opt
+    c_span: I32 = 1
+    r_span: I32 = 1
+    kitty_compute_cell_span(img.width, img.height, req_c, req_r, cell_w, cell_h, &c_span, &r_span)
+    reply = kitty_format_reply(img.id, pid, true, "", quiet)
+    return KittyExecOutcome.new(true, !no_cursor, c_span, r_span, true, reply, img.id, pid, x_off, y_off, z_index)
+  end
+
+  # Chunked continuation (when st.in_chunk is true and no new header overrides it)
+  if st.in_chunk
+    if !st.chunk_overflowed
+      if st.chunk_data.len + payload_slice.len <= kitty_max_b64_bytes
+        pi: Usize = 0
+        while pi < payload_slice.len
+          st.chunk_data.push(payload_slice[pi])
+          pi += 1
+        end
+      else
+        st.chunk_overflowed = true
+      end
+    end
+    if more != 0
+      return outcome_noop()
+    end
+    # Final chunk arrived: restore initial chunk metadata
+    action = st.chunk_action
+    format = st.chunk_format
+    medium = st.chunk_medium
+    compress = st.chunk_compress
+    id = st.chunk_id
+    pid = st.chunk_pid
+    src_w = st.chunk_src_w
+    src_h = st.chunk_src_h
+    req_c = st.chunk_cols
+    req_r = st.chunk_rows
+    x_off = st.chunk_x_off
+    y_off = st.chunk_y_off
+    quiet = st.chunk_quiet
+    no_cursor = st.chunk_no_cursor
+    z_index = st.chunk_z
+    overflowed = st.chunk_overflowed
+    final_data = st.chunk_data
+    st.in_chunk = false
+    st.chunk_data = Array[U8].new()
+    st.chunk_overflowed = false
+    if overflowed
+      reply = kitty_format_reply(id, pid, false, "EFBIG", quiet)
+      return KittyExecOutcome.new(false, false, 0, 0, false, reply, id, pid, 0, 0, 0)
+    end
+    payload_slice = final_data.as_slice
+  elsif more != 0
+    # Start a new chunked transfer
+    st.in_chunk = true
+    st.chunk_action = action
+    if !has_action
+      st.chunk_action = 116 # 't'
+    end
+    st.chunk_format = format
+    if !has_format
+      st.chunk_format = 32
+    end
+    st.chunk_medium = medium
+    if !has_medium
+      st.chunk_medium = 100
+    end
+    st.chunk_compress = compress
+    st.chunk_id = id
+    st.chunk_pid = pid
+    st.chunk_src_w = src_w
+    st.chunk_src_h = src_h
+    st.chunk_cols = req_c
+    st.chunk_rows = req_r
+    st.chunk_x_off = x_off
+    st.chunk_y_off = y_off
+    st.chunk_quiet = quiet
+    st.chunk_no_cursor = no_cursor
+    st.chunk_z = z_index
+    st.chunk_overflowed = false
+    st.chunk_data = Array[U8].new()
+    if payload_slice.len <= kitty_max_b64_bytes
+      pi: Usize = 0
+      while pi < payload_slice.len
+        st.chunk_data.push(payload_slice[pi])
+        pi += 1
+      end
+    else
+      st.chunk_overflowed = true
+    end
+    return outcome_noop()
+  end
+
+  # Decode transmitted image ('t' or 'T')
+  if action != 116 and action != 84 # 't' or 'T'
+    return outcome_noop()
+  end
+
+  img_res = kitty_decode_payload(format, medium, compress, src_w, src_h, payload_slice)
+  img: KittyImage = KittyImage.new(0, 0, 0, Array[U8].new())
+  match img_res
+  when .ok(v)
+    img = v
+  when .err(e)
+    reply = kitty_format_reply(id, pid, false, e, quiet)
+    return KittyExecOutcome.new(false, false, 0, 0, false, reply, id, pid, 0, 0, 0)
+  end
+
+  img.id = id
+  stored_id = kitty_store_image(st, img)
+  reply = kitty_format_reply(stored_id, pid, true, "", quiet)
+
+  if action == 84 # 'T' transmit and display
+    c_span: I32 = 1
+    r_span: I32 = 1
+    kitty_compute_cell_span(img.width, img.height, req_c, req_r, cell_w, cell_h, &c_span, &r_span)
+    return KittyExecOutcome.new(true, !no_cursor, c_span, r_span, true, reply, stored_id, pid, x_off, y_off, z_index)
+  end
+
+  KittyExecOutcome.new(false, false, 0, 0, false, reply, stored_id, pid, 0, 0, 0)
+end

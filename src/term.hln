@@ -6,6 +6,7 @@
 # shell integration, and selection extraction.
 
 import "std/str" as str
+import "kitty_gfx" as kgfx
 import "sysprobe" as sp
 
 const color_default: U32 = 0xFF000000
@@ -29,6 +30,8 @@ const parse_esc_charset: I32 = 5
 const parse_dcs: I32 = 6
 const parse_dcs_esc: I32 = 7
 const parse_esc_hash: I32 = 8
+const parse_apc: I32 = 9
+const parse_apc_esc: I32 = 10
 
 struct Cell
   cp: U32
@@ -262,6 +265,14 @@ class Terminal
   csi_buf: Array[U8]
   osc_buf: Array[U8]
   osc_overflowed: Bool
+  apc_buf: Array[U8]
+  apc_is_kitty: Bool
+  apc_started: Bool
+  apc_overflowed: Bool
+  total_scrolled: I32
+  cell_w: I32
+  cell_h: I32
+  kitty: kgfx.KittyState
   utf8_cp: U32
   utf8_rem: I32
   utf8_min_cp: U32
@@ -369,6 +380,14 @@ class Terminal
     @csi_buf = Array[U8].new()
     @osc_buf = Array[U8].new()
     @osc_overflowed = false
+    @apc_buf = Array[U8].new()
+    @apc_is_kitty = false
+    @apc_started = false
+    @apc_overflowed = false
+    @total_scrolled = 0
+    @cell_w = 9
+    @cell_h = 18
+    @kitty = kgfx.KittyState.new()
     @utf8_cp = 0
     @utf8_rem = 0
     @utf8_min_cp = 0
@@ -569,7 +588,11 @@ def term_take_osc52_clipboard(t: Terminal) -> String?
 end
 
 def term_push_scrollback(t: Terminal, row: Array[Cell]) -> Void
-  if t.in_alt_screen or t.scrollback_limit <= 0
+  if t.in_alt_screen
+    return
+  end
+  t.total_scrolled += 1
+  if t.scrollback_limit <= 0
     return
   end
   t.scrollback.push(clone_row(row))
@@ -1002,6 +1025,12 @@ def term_reset(t: Terminal) -> Void
   t.csi_buf = Array[U8].new()
   t.osc_buf = Array[U8].new()
   t.osc_overflowed = false
+  t.apc_buf = Array[U8].new()
+  t.apc_is_kitty = false
+  t.apc_started = false
+  t.apc_overflowed = false
+  t.total_scrolled = 0
+  kgfx.kitty_clear_all(t.kitty)
   t.utf8_cp = 0
   t.utf8_rem = 0
   t.utf8_min_cp = 0
@@ -1795,6 +1824,9 @@ def term_dispatch_csi(t: Terminal, final: U8) -> Void
         g[y.to_usize] = make_blank_row(t.cols, color_default, t.cur_bg)
         y += 1
       end
+      if t.in_alt_screen
+        kgfx.kitty_clear_screen(t.kitty, true)
+      end
       term_mark_all_dirty(t)
     elsif mode == 3
       # Erase scrollback buffer only (preserving visible screen per xterm spec)
@@ -1978,6 +2010,77 @@ def term_dispatch_csi(t: Terminal, final: U8) -> Void
     if csi_param_raw(params, 0, 0) == 0
       term_queue_esc(t, "[?62;22c")
     end
+  elsif final == 116 # 't' XTWINOPS window/cell size queries
+    op = csi_param_raw(params, 0, 0)
+    if op == 14
+      pw = t.cols * t.cell_w
+      ph = t.rows * t.cell_h
+      term_queue_esc(t, "[4;#{ph};#{pw}t")
+    elsif op == 16
+      term_queue_esc(t, "[6;#{t.cell_h};#{t.cell_w}t")
+    elsif op == 18
+      term_queue_esc(t, "[8;#{t.rows};#{t.cols}t")
+    end
+  end
+end
+
+def term_dispatch_apc(t: Terminal) -> Void
+  if !t.apc_is_kitty or t.apc_overflowed or t.apc_buf.len == 0
+    return
+  end
+  cur_abs = t.cur_y
+  if !t.in_alt_screen
+    cur_abs = t.total_scrolled + t.cur_y
+  end
+  out = kgfx.kitty_exec(t.kitty, t.apc_buf.as_slice, t.cur_x, cur_abs, t.cell_w, t.cell_h, t.in_alt_screen)
+  if out.reply.len > 0
+    ri: Usize = 0
+    while ri < out.reply.len
+      t.reply_queue.push(out.reply[ri])
+      ri += 1
+    end
+  end
+  if out.placed
+    start_row = t.cur_y
+    start_col = t.cur_x
+    if out.move_cursor and start_row + out.rows > t.rows
+      need_scroll = (start_row + out.rows) - t.rows
+      if need_scroll > t.rows
+        need_scroll = t.rows
+      end
+      term_scroll_up_region_ex(t, 0, t.rows - 1, need_scroll, true)
+      start_row -= need_scroll
+      if start_row < 0
+        start_row = 0
+      end
+    end
+    place_abs = start_row
+    if !t.in_alt_screen
+      place_abs = t.total_scrolled + start_row
+    end
+    pl = kgfx.KittyPlacement.new(out.image_id, out.placement_id, place_abs, start_col, out.cols, out.rows, out.x_off, out.y_off, out.z_index, t.in_alt_screen)
+    kgfx.kitty_add_placement(t.kitty, pl)
+    if out.move_cursor
+      ny = start_row + out.rows - 1
+      if ny >= t.rows
+        ny = t.rows - 1
+      end
+      if ny < 0
+        ny = 0
+      end
+      t.cur_y = ny
+      nx = start_col + out.cols
+      if nx >= t.cols
+        t.cur_x = 0
+        term_newline(t)
+      else
+        t.cur_x = nx
+      end
+      t.pending_wrap = false
+    end
+  end
+  if out.changed or out.placed
+    term_mark_all_dirty(t)
   end
 end
 
@@ -2114,8 +2217,14 @@ def term_handle_esc_byte(t: Terminal, b: U8) -> Void
     t.osc_buf = Array[U8].new()
     t.osc_overflowed = false
     t.pstate = parse_osc
-  elsif b == 80 or b == 88 or b == 94 or b == 95 # 'P' DCS, 'X' SOS, '^' PM, '_' APC
+  elsif b == 80 or b == 88 or b == 94 # 'P' DCS, 'X' SOS, '^' PM
     t.pstate = parse_dcs
+  elsif b == 95 # '_' APC (Kitty Graphics Protocol starts with 'G')
+    t.apc_buf = Array[U8].new()
+    t.apc_is_kitty = false
+    t.apc_started = false
+    t.apc_overflowed = false
+    t.pstate = parse_apc
   elsif b == 35 # '#' DEC line/screen sequences (e.g. ESC # 8 DECALN)
     t.pstate = parse_esc_hash
   elsif b == 37 or b == 40 or b == 41 or b == 42 or b == 43 or b == 45 or b == 46 or b == 47 # charset designators
@@ -2192,11 +2301,52 @@ def term_feed_byte(t: Terminal, b: U8) -> Void
     end
     return
   elsif t.pstate == parse_dcs_esc
-    if b == 92 # '\' ST terminates DCS/APC/PM/SOS
+    if b == 92 # '\' ST terminates DCS/PM/SOS
       t.pstate = parse_ground
     elsif b == 27
       # Stay in parse_dcs_esc
     else
+      t.pstate = parse_esc
+      term_handle_esc_byte(t, b)
+    end
+    return
+  elsif t.pstate == parse_apc
+    if b == 27
+      t.pstate = parse_apc_esc
+    elsif b == 24 or b == 26 # CAN / SUB aborts APC
+      t.apc_buf = Array[U8].new()
+      t.apc_is_kitty = false
+      t.apc_started = false
+      t.apc_overflowed = false
+      t.pstate = parse_ground
+    elsif !t.apc_started
+      t.apc_started = true
+      if b == 71 # 'G' Kitty Graphics Protocol
+        t.apc_is_kitty = true
+      end
+    elsif t.apc_is_kitty and !t.apc_overflowed
+      if t.apc_buf.len < 25165824
+        t.apc_buf.push(b)
+      else
+        t.apc_overflowed = true
+      end
+    end
+    return
+  elsif t.pstate == parse_apc_esc
+    if b == 92 # '\' ST terminates APC
+      term_dispatch_apc(t)
+      t.apc_buf = Array[U8].new()
+      t.apc_is_kitty = false
+      t.apc_started = false
+      t.apc_overflowed = false
+      t.pstate = parse_ground
+    elsif b == 27
+      # Stay in parse_apc_esc
+    else
+      t.apc_buf = Array[U8].new()
+      t.apc_is_kitty = false
+      t.apc_started = false
+      t.apc_overflowed = false
       t.pstate = parse_esc
       term_handle_esc_byte(t, b)
     end

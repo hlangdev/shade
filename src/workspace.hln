@@ -403,15 +403,19 @@ def ws_apply_pane_rect(p: Pane, rx: I32, ry: I32, rw: I32, rh: I32, pad_x: I32, 
   cols: I32 = 80
   rows: I32 = 24
   scl.scale_compute_grid(w, h, pad_x, pad_y, cw, ch, &cols, &rows)
+  p.term.cell_w = cw
+  p.term.cell_h = ch
+  grid_px_w = cols * cw
+  grid_px_h = rows * ch
   grid_changed = (p.term.cols != cols or p.term.rows != rows)
-  px_changed = (p.last_pty_px_w != w or p.last_pty_px_h != h)
+  px_changed = (p.last_pty_px_w != grid_px_w or p.last_pty_px_h != grid_px_h)
   if grid_changed
     termmod.term_resize(p.term, cols, rows)
   end
   if grid_changed or px_changed
-    ptymod.pty_resize(p.pty, cols, rows, w, h)
-    p.last_pty_px_w = w
-    p.last_pty_px_h = h
+    ptymod.pty_resize(p.pty, cols, rows, grid_px_w, grid_px_h)
+    p.last_pty_px_w = grid_px_w
+    p.last_pty_px_h = grid_px_h
   end
 end
 

@@ -1,6 +1,6 @@
 #!/bin/sh
 # SPDX-License-Identifier: BSD-3-Clause
-# Copyright (c) 2026 buntatoes
+# Copyright (c) 2026 The H Project Contributors
 #
 # Install shade and register its freedesktop desktop entry and icon.
 # Supports local checkouts (`./scripts/install.sh`) and remote invocation:

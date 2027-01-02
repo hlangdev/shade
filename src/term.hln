@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: BSD-3-Clause
-# Copyright (c) 2026 buntatoes
+# Copyright (c) 2026 The H Project Contributors
 #
 # Full VT100 / xterm-256color / 24-bit truecolor terminal state machine with
 # UTF-8 streaming decode, alternate screen buffer, scrollback ring, OSC 7/133

@@ -126,4 +126,4 @@ make build && ./build/shade --smoke-test
 
 ## License
 
-Copyright 2026 buntatoes. Licensed under the [BSD 3-Clause License](LICENSE) (`BSD-3-Clause`).
+Copyright 2026 The H Project Contributors. Licensed under the [BSD 3-Clause License](LICENSE) (`BSD-3-Clause`).

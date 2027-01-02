@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: BSD-3-Clause
-# Copyright (c) 2026 buntatoes
+# Copyright (c) 2026 The H Project Contributors
 #
 # shade — Native H terminal emulator with Ghostty-inspired configuration,
 # Nerd Font icons, OS/CWD/git status bar, tabs, and splits.
